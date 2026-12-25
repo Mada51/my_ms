@@ -177,7 +177,7 @@ scenarios.simulcast = () => {
       below += (await stats(sub)).video.frameWidth < 1280;
       await sleep(250);
     }
-    assert(below >= 28, `only ${below}/40 samples fit a 700 kbps limit`);
+    assert(below >= 32, `only ${below}/40 samples fit a 700 kbps limit`);
     net.downKbps = 0;
     const back = await until(sub, 'recover top layer', (s) => s.video?.frameWidth === 1280, 40);
     const s = await stats(sub);

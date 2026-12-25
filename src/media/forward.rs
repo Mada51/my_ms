@@ -245,6 +245,12 @@ impl RetransmitCache {
         self.slots[at] = Some(cached);
     }
 
+    /// 레이어가 바뀌면 이전 레이어의 프레임은 새 키프레임으로 대체된다. 그것을 재전송하면
+    /// 가뜩이나 막힌 링크에서 키프레임을 밀어내므로 비운다.
+    pub fn clear(&mut self) {
+        self.slots.fill_with(|| None);
+    }
+
     pub fn get(&mut self, sequence: u16) -> Option<&mut Cached> {
         let at = sequence as usize & (self.slots.len() - 1);
         self.slots[at]
@@ -363,5 +369,7 @@ mod tests {
         }
         assert!(cache.get(65534).is_none());
         assert!(cache.get(65535).is_some() && cache.get(2).is_some());
+        cache.clear();
+        assert!(cache.get(2).is_none());
     }
 }

@@ -125,6 +125,7 @@ impl Subscriber {
         if kind == MediaKind::Video && before != after {
             self.wanted.store(track.forwarder.wanted_layers(), Relaxed);
             if before.is_some() {
+                track.cache.clear();
                 add(&self.metrics.layer_switches, 1);
             }
             info!(from = ?before, to = ?after, estimate = self.bwe.estimate_bps(), "layer");
