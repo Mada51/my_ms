@@ -12,7 +12,11 @@ STUN/ICE, SDP, RTP/RTCP, TWCC, 혼잡 제어는 직접 구현했습니다. 암�
 
 ## 실행
 
-Rust 1.95 이상, C 컴파일러, OpenSSL 개발 헤더(`libssl-dev`)가 필요합니다.
+Rust 1.95 이상, C 컴파일러와 make, OpenSSL 개발 헤더, libclang이 필요합니다. Ubuntu에서는 다음과 같이 설치합니다.
+
+```bash
+sudo apt-get install -y build-essential pkg-config libssl-dev libclang-dev
+```
 
 ```bash
 cargo run --release
@@ -93,10 +97,14 @@ cargo test
 ```
 
 ```bash
+npm install --prefix e2e && npx --prefix e2e playwright install chromium
+```
+
+```bash
 cargo build --release && node e2e/run.mjs
 ```
 
-`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목을 시험합니다.
+`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목을 시험합니다. PR과 `main` 푸시마다 GitHub Actions가 둘 다 실행합니다.
 
 부하 측정 도구의 인자는 구독자 수, kbps, 초입니다.
 
