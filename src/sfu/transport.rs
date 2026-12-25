@@ -1,0 +1,196 @@
+//! 세션 하나의 ICE-lite + DTLS + SRTP 전송 계층.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info};
+
+use super::udp::{Datagram, Registration};
+use crate::proto::dtls::{DatagramSink, DtlsError, DtlsEvent, DtlsServer, SrtpPair};
+use crate::proto::{rtp, stun};
+
+/// 선택된 경로가 이 시간 동안 조용하면 우선순위가 낮은 경로로도 옮긴다.
+const PATH_SILENCE: Duration = Duration::from_secs(3);
+
+pub enum Incoming {
+    Nothing,
+    Connected,
+    Rtp(Vec<u8>),
+    Rtcp(Vec<u8>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Closed {
+    #[error("peer closed the DTLS connection")]
+    ByPeer,
+    #[error("timed out waiting for the peer")]
+    Timeout,
+    #[error(transparent)]
+    Dtls(#[from] DtlsError),
+}
+
+struct Path {
+    addr: SocketAddr,
+    priority: u32,
+    last_seen: Instant,
+}
+
+pub struct Transport {
+    password: String,
+    registration: Registration,
+    sink: Arc<dyn DatagramSink>,
+    dtls: DtlsServer,
+    srtp: Option<SrtpPair>,
+    path: Option<Path>,
+    started: Instant,
+    last_consent: Instant,
+    timeout: Duration,
+}
+
+impl Transport {
+    pub fn new(
+        password: String,
+        registration: Registration,
+        sink: Arc<dyn DatagramSink>,
+        dtls: DtlsServer,
+        timeout: Duration,
+        now: Instant,
+    ) -> Self {
+        Transport {
+            password,
+            registration,
+            sink,
+            dtls,
+            srtp: None,
+            path: None,
+            started: now,
+            last_consent: now,
+            timeout,
+        }
+    }
+
+    pub fn handle(&mut self, datagram: Datagram, now: Instant) -> Result<Incoming, Closed> {
+        let Datagram { mut data, from } = datagram;
+        match data.first() {
+            Some(0..=3) => {
+                self.handle_stun(&data, from, now);
+                Ok(Incoming::Nothing)
+            }
+            Some(20..=63) => {
+                let event = self.dtls.handle(data)?;
+                self.on_dtls(event)
+            }
+            Some(128..=191) => {
+                let Some(srtp) = &mut self.srtp else {
+                    return Ok(Incoming::Nothing);
+                };
+                // 인증 실패와 재전송 중복은 조용히 버린다.
+                Ok(if rtp::is_rtcp(&data) {
+                    match srtp.inbound.unprotect_rtcp(&mut data) {
+                        Ok(()) => Incoming::Rtcp(data),
+                        Err(_) => Incoming::Nothing,
+                    }
+                } else {
+                    match srtp.inbound.unprotect(&mut data) {
+                        Ok(()) => Incoming::Rtp(data),
+                        Err(_) => Incoming::Nothing,
+                    }
+                })
+            }
+            _ => Ok(Incoming::Nothing),
+        }
+    }
+
+    fn on_dtls(&mut self, event: DtlsEvent) -> Result<Incoming, Closed> {
+        match event {
+            DtlsEvent::Pending => Ok(Incoming::Nothing),
+            DtlsEvent::Connected(pair) => {
+                self.srtp = Some(pair);
+                Ok(Incoming::Connected)
+            }
+            DtlsEvent::Closed => Err(Closed::ByPeer),
+        }
+    }
+
+    fn handle_stun(&mut self, data: &[u8], from: SocketAddr, now: Instant) {
+        let Some(msg) = stun::Message::parse(data) else {
+            return;
+        };
+        if msg.kind != stun::BINDING_REQUEST || !msg.verify(&self.password) {
+            debug!(%from, "ignoring unauthenticated STUN message");
+            return;
+        }
+        self.last_consent = now;
+        self.registration.add_addr(from);
+        let reply = stun::binding_success(&msg.transaction, from, &self.password);
+        self.sink.send(&reply, from);
+
+        let priority = msg.priority.unwrap_or(0);
+        let select = match &mut self.path {
+            None => true,
+            Some(path) if path.addr == from => {
+                path.last_seen = now;
+                path.priority = priority;
+                false
+            }
+            // 브라우저는 여러 경로에 동시에 USE-CANDIDATE를 붙일 수 있어 우선순위로 고른다.
+            Some(path) => {
+                msg.use_candidate
+                    && (priority > path.priority || now - path.last_seen > PATH_SILENCE)
+            }
+        };
+        if select {
+            info!(%from, "selected media path");
+            self.path = Some(Path {
+                addr: from,
+                priority,
+                last_seen: now,
+            });
+            self.dtls.set_peer(from);
+        }
+    }
+
+    /// 타이머 처리: 핸드셰이크 재전송과 만료 확인.
+    pub fn tick(&mut self, now: Instant) -> Result<Incoming, Closed> {
+        let since = if self.srtp.is_some() {
+            self.last_consent
+        } else {
+            self.started
+        };
+        if now - since > self.timeout {
+            return Err(Closed::Timeout);
+        }
+        if self.srtp.is_none() && self.path.is_some() {
+            let event = self.dtls.drive()?;
+            return self.on_dtls(event);
+        }
+        Ok(Incoming::Nothing)
+    }
+
+    /// `packet`을 제자리에서 암호화해 보낸다. 호출 뒤 내용은 쓸 수 없다.
+    pub fn send_rtp(&mut self, packet: &mut Vec<u8>) {
+        if let (Some(srtp), Some(path)) = (&mut self.srtp, &self.path) {
+            match srtp.outbound.protect(packet) {
+                Ok(()) => self.sink.send(packet, path.addr),
+                Err(e) => debug!(error = %e, "SRTP protect failed"),
+            }
+        }
+    }
+
+    pub fn send_rtcp(&mut self, packet: &mut Vec<u8>) {
+        if packet.is_empty() {
+            return;
+        }
+        if let (Some(srtp), Some(path)) = (&mut self.srtp, &self.path) {
+            match srtp.outbound.protect_rtcp(packet) {
+                Ok(()) => self.sink.send(packet, path.addr),
+                Err(e) => debug!(error = %e, "SRTCP protect failed"),
+            }
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.dtls.close();
+    }
+}

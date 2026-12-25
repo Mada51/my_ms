@@ -1,1 +1,121 @@
 # my_ms
+
+Rust로 만든 WebRTC SFU 미디어 서버입니다. WHIP(RFC 9725)으로 송출받아 WHEP 시청자에게 재인코딩 없이 중계합니다.
+
+- **코덱**: Opus / VP8, H.264, VP9, AV1
+- **시뮬캐스트**: 시청자마다 대역폭을 추정해 레이어를 자동 전환 (VP8, H.264, AV1)
+- **손실 복구**: 양방향 NACK, RTX, PLI
+- **네트워크**: UDP 포트 하나로 전체 세션 처리, ICE-lite, DTLS-SRTP (AES-128-GCM 우선)
+- **운영**: Bearer 토큰, Prometheus 지표, 정상 종료
+
+STUN/ICE, SDP, RTP/RTCP, TWCC, 혼잡 제어는 직접 구현했습니다. 암호 연산은 OpenSSL과 libsrtp에 맡깁니다.
+
+## 실행
+
+Rust 1.95 이상, C 컴파일러, OpenSSL 개발 헤더(`libssl-dev`)가 필요합니다.
+
+```bash
+cargo run --release
+```
+
+`http://localhost:8080` 을 탭 두 개로 열고, 서로 다른 이름으로 같은 방에 입장한 뒤 카메라를 송출하면 됩니다.
+
+## API
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/whip/{room}/{stream}` | 송출 시작 (`application/sdp`) |
+| POST | `/whep/{room}/{stream}` | 시청 시작 (`application/sdp`) |
+| PATCH / DELETE | `/session/{id}` | Trickle ICE / 종료. 주소는 응답의 `Location` 헤더 |
+| GET | `/api/rooms/{room}/streams` | 송출 중인 스트림, 코덱, 레이어별 비트레이트 |
+| GET | `/metrics`, `/healthz` | Prometheus 지표, 상태 확인 |
+
+같은 이름으로 이미 송출 중이면 409, 송출 중이 아닌 스트림을 시청하면 404, 맞는 코덱이 없으면 406을 돌려줍니다.
+퍼블리셔가 끝나면 시청 세션도 함께 닫히므로 클라이언트가 다시 연결해야 합니다.
+
+## 설정
+
+모든 옵션은 `--help`로 볼 수 있고 환경 변수로도 지정할 수 있습니다.
+
+| 환경 변수 | 기본값 | 설명 |
+|---|---|---|
+| `MS_HTTP_BIND` | `0.0.0.0:8080` | 시그널링 주소 |
+| `MS_UDP_BIND` | `0.0.0.0:5000` | 미디어 주소 |
+| `MS_PUBLIC_IP` | 자동 감지 | ICE 후보로 알릴 IP. **클라우드와 NAT 뒤에서는 필수** |
+| `MS_PUBLIC_PORT` | UDP 포트 | 외부에서 보이는 포트가 다를 때 |
+| `MS_PUBLISH_TOKEN` / `MS_SUBSCRIBE_TOKEN` | 없음 | 송출 / 시청 Bearer 토큰 |
+| `MS_MAX_SESSIONS` | `2000` | 동시 세션 상한 |
+| `MS_MAX_VIDEO_KBPS` | 없음 | 퍼블리셔 비트레이트 상한 |
+| `MS_UDP_SOCKETS` | CPU 수(최대 8) | `SO_REUSEPORT` 수신 소켓 수 (Linux) |
+| `MS_ICE_TIMEOUT` | `15` | 연결 및 consent 만료(초) |
+
+## 배포할 때
+
+- **토큰을 설정하세요.** 기본값은 누구나 송출하고 시청할 수 있습니다. `/metrics`에는 인증이 없으니 외부에 노출하지 마세요.
+- **HTTPS가 필요합니다.** 브라우저는 localhost가 아니면 HTTPS에서만 카메라를 허용합니다. TLS는 nginx나 Caddy 같은 리버스 프록시에서 처리하세요. 미디어(UDP)는 프록시를 거치지 않습니다.
+- **방화벽**에서 UDP 5000을 엽니다.
+- **커널 버퍼**를 키우면 키프레임 버스트 때 손실이 줄어듭니다.
+
+```bash
+sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+```
+
+## 구조
+
+```
+              HTTP (axum)                         UDP 단일 포트 (SO_REUSEPORT × N)
+ WHIP/WHEP ───────┐                    ┌────────────── STUN → ufrag, 그 외 → 주소
+                  ▼                    ▼
+              ┌────────── Sfu: 방/스트림 레지스트리 ──────────┐
+              │                                               │
+        Publisher 액터 ───────── Source ─────────► Subscriber 액터 × N
+        복호화, NACK, TWCC      Arc 패킷 공유      레이어 선택, 재작성, 암호화
+              ▲                                               │
+              └────────────── 키프레임 요청 (PLI) ◄───────────┘
+```
+
+- **세션마다 액터(tokio 태스크) 하나**가 상태를 독점해 핫패스에 잠금이 거의 없습니다. 느린 시청자는 자기 큐에서만 패킷을 잃고 다른 시청자에게 영향을 주지 않습니다.
+- **페이로드는 `Arc`로 공유**합니다. 재전송 캐시도 참조만 보관하므로 시청자당 메모리가 작습니다. 시청자마다 드는 비용은 헤더 재작성과 SRTP 암호화입니다.
+- **지터 버퍼가 없습니다.** 도착 즉시 전달하고 순서 복원은 시청자가 합니다.
+- **레이어 전환**은 키프레임 경계에서 일어나며, 시퀀스, 타임스탬프, VP8 picture ID를 이어 붙여 디코더에는 스트림 하나로 보입니다.
+
+| 경로 | 역할 |
+|---|---|
+| `src/proto` | 네트워크 포맷: STUN, SDP, RTP, RTCP, TWCC, DTLS |
+| `src/media` | I/O 없는 로직: 손실 감지, 대역폭 추정, 레이어 선택, 패킷 재작성 |
+| `src/sfu` | 세션 액터, UDP 다중화, 레지스트리 |
+| `src/http.rs` | WHIP/WHEP 시그널링 |
+
+## 테스트
+
+```bash
+cargo test
+```
+
+```bash
+cargo build --release && node e2e/run.mjs
+```
+
+`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목을 시험합니다.
+
+부하 측정 도구의 인자는 구독자 수, kbps, 초입니다.
+
+```bash
+cargo run --release --example load -- 1000 1500 10
+```
+
+Xeon 2.1GHz 4코어 루프백에서 잰 값입니다. 합성 1.5Mbps 스트림 하나를 중계했고, 실제 네트워크와 TWCC 처리 비용은 포함되지 않습니다.
+
+| 구독자 | 송신 | 전달률 | 서버 CPU |
+|---|---|---|---|
+| 300 | 0.44 Gbps | 100% | 0.40 코어 |
+| 1000 | 1.48 Gbps | 100% | 1.04 코어 |
+
+## 현재 한계
+
+- **UDP만 지원합니다.** UDP가 막힌 망에서는 별도 TURN 서버가 필요합니다.
+- **단일 노드입니다.** 노드 간 중계(cascading)가 없으므로 방 단위로 노드를 나눠야 합니다.
+- **대역폭 여유 탐색**은 패딩 대신 상위 레이어를 잠깐 보내 보는 방식입니다. 병목이 이어지는 시청자는 시험할 때(4초에서 시작해 60초까지 벌어지는 간격) 짧게 끊길 수 있습니다.
+- 데이터 채널, ICE 재시작, 녹화, 트랜스코딩, VP9 시뮬캐스트/SVC는 지원하지 않습니다.
+- `srtp` 크레이트는 다소 오래된 libsrtp(2.3.0-pre)를 함께 빌드합니다. 운영 전에 시스템 libsrtp로 바꿀지 검토하세요.
+- 토큰은 서버 전체에 하나씩입니다. 방이나 사용자별 권한이 필요하면 앞단에서 처리하거나 `http.rs`의 `authorize`를 확장하세요.
