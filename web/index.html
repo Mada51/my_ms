@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>my_ms SFU</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f4f5f7, #111417); --panel: light-dark(#fff, #1b2025);
+    --line: light-dark(#d5d9df, #323a42); --text: light-dark(#1a1f25, #e6eaee);
+    --muted: light-dark(#5b6672, #97a3af); --accent: light-dark(#0b6b57, #4cc3a5);
+    --on-accent: light-dark(#fff, #06211a); --danger: light-dark(#b3261e, #ff8f86);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; padding: 16px;
+           background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0 12px 6px 0; }
+  label { display: grid; gap: 2px; font-size: 12px; color: var(--muted); }
+  input { width: 140px; }
+  input, button { font: inherit; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line);
+                  background: var(--bg); color: var(--text); }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { flex-basis: 100%; min-height: 1.5em; color: var(--muted); }
+  #status.error { color: var(--danger); }
+  main { display: grid; gap: 12px; padding: 16px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); }
+  figure { margin: 0; overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  video { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; }
+  figcaption { padding: 8px 12px; }
+  figcaption small { display: block; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #empty { grid-column: 1 / -1; padding: 48px 16px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>my_ms SFU</h1>
+  <label>방 <input id="room" autocomplete="off"></label>
+  <label>내 이름 <input id="name" autocomplete="off"></label>
+  <label>토큰 (설정한 경우) <input id="token" type="password" autocomplete="off"></label>
+  <button id="join" class="primary">입장</button>
+  <button id="camera" disabled>카메라 송출</button>
+  <button id="screen" disabled>화면 공유</button>
+  <button id="stop" disabled>송출 중지</button>
+  <div id="status" role="status">방에 입장하면 송출 중인 스트림이 자동으로 재생됩니다.</div>
+</header>
+<main id="grid"><p id="empty">재생 중인 스트림이 없습니다.</p></main>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+$('room').value = query.get('room') ?? 'lobby';
+$('name').value = query.get('name') ?? 'user-' + Math.random().toString(36).slice(2, 6);
+
+const remote = new Map(); // 스트림 이름 → 재생 세션
+let local = null;
+let joined = null;
+
+const auth = () => $('token').value ? { Authorization: 'Bearer ' + $('token').value } : {};
+function status(text, error = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('error', error);
+}
+
+// WHIP과 WHEP는 방향만 다르고 절차가 같다: offer를 POST하고 answer를 받는다.
+async function negotiate(pc, url) {
+  await pc.setLocalDescription();
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/sdp', ...auth() },
+    body: pc.localDescription.sdp,
+  });
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() });
+  return new URL(response.headers.get('Location'), location.href);
+}
+
+function tile(name, stream, muted) {
+  const figure = document.createElement('figure');
+  const video = Object.assign(document.createElement('video'), { autoplay: true, playsInline: true, muted });
+  const caption = document.createElement('figcaption');
+  const stats = document.createElement('small');
+  video.srcObject = stream;
+  caption.append(name, stats);
+  figure.append(video, caption);
+  $('grid').append(figure);
+  $('empty').hidden = true;
+  return { figure, video, stats };
+}
+
+function removeTile(t) {
+  t.figure.remove();
+  $('empty').hidden = $('grid').querySelector('figure') !== null;
+}
+
+async function publish(media, isScreen) {
+  await unpublish();
+  const pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+  const session = local = { pc, media, tile: tile($('name').value + ' (나)', media, true) };
+  for (const track of media.getTracks()) {
+    const simulcast = track.kind === 'video' && !isScreen;
+    pc.addTransceiver(track, {
+      direction: 'sendonly',
+      streams: [media],
+      sendEncodings: simulcast ? [
+        { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 150_000 },
+        { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 500_000 },
+        { rid: 'f', maxBitrate: 2_000_000 },
+      ] : undefined,
+    });
+    track.onended = unpublish;
+  }
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') status('송출 중입니다.');
+    if (pc.connectionState === 'failed' && local === session) {
+      status('송출 연결이 끊겼습니다. 다시 시도하세요.', true);
+      unpublish();
+    }
+  };
+  $('stop').disabled = false;
+  try {
+    session.url = await negotiate(pc, `/whip/${joined.room}/${joined.name}`);
+  } catch (e) {
+    await unpublish();
+    throw e;
+  }
+}
+
+async function unpublish() {
+  const session = local;
+  if (!session) return;
+  local = null;
+  $('stop').disabled = true;
+  session.media.getTracks().forEach((t) => t.stop());
+  session.pc.close();
+  removeTile(session.tile);
+  if (session.url) await fetch(session.url, { method: 'DELETE', headers: auth() }).catch(() => {});
+}
+
+async function subscribe(name) {
+  const pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
+  const media = new MediaStream();
+  const session = { pc, tile: tile(name, media, false), bytes: 0, at: 0 };
+  remote.set(name, session);
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.ontrack = ({ track }) => media.addTrack(track);
+  pc.onconnectionstatechange = () => {
+    if (['failed', 'closed'].includes(pc.connectionState)) unsubscribe(name);
+  };
+  try {
+    session.url = await negotiate(pc, `/whep/${joined.room}/${name}`);
+  } catch (e) {
+    unsubscribe(name);
+    throw e;
+  }
+}
+
+function unsubscribe(name) {
+  const session = remote.get(name);
+  if (!session) return;
+  remote.delete(name);
+  session.pc.close();
+  removeTile(session.tile);
+  if (session.url) fetch(session.url, { method: 'DELETE', headers: auth() }).catch(() => {});
+}
+
+async function refresh() {
+  const response = await fetch(`/api/rooms/${joined.room}/streams`, { headers: auth() });
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  const names = new Set((await response.json()).map((s) => s.stream));
+  names.delete(joined.name);
+  for (const name of remote.keys()) if (!names.has(name)) unsubscribe(name);
+  await Promise.all([...names].filter((n) => !remote.has(n)).map(subscribe));
+}
+
+async function updateStats(session) {
+  const report = await session.pc.getStats();
+  for (const s of report.values()) {
+    if (s.type !== 'inbound-rtp' || s.kind !== 'video') continue;
+    const kbps = session.at ? Math.round((s.bytesReceived - session.bytes) * 8 / (s.timestamp - session.at)) : 0;
+    [session.bytes, session.at] = [s.bytesReceived, s.timestamp];
+    session.tile.stats.textContent =
+      `${s.frameWidth ?? 0}×${s.frameHeight ?? 0} · ${Math.round(s.framesPerSecond ?? 0)}fps · ${kbps}kbps · 손실 ${s.packetsLost}`;
+  }
+}
+
+async function poll() {
+  try {
+    await refresh();
+    await Promise.all([...remote.values()].map(updateStats));
+  } catch (e) {
+    status(e.message, true);
+  }
+  setTimeout(poll, 1500);
+}
+
+$('join').onclick = () => {
+  const valid = /^[A-Za-z0-9_-]{1,64}$/;
+  if (!valid.test($('room').value) || !valid.test($('name').value)) {
+    return status('방과 이름은 영문, 숫자, -, _ 로 64자까지 쓸 수 있습니다.', true);
+  }
+  joined = { room: $('room').value, name: $('name').value };
+  for (const id of ['room', 'name', 'join']) $(id).disabled = true;
+  for (const id of ['camera', 'screen']) $(id).disabled = false;
+  status(`${joined.room} 방에 입장했습니다.`);
+  poll();
+};
+
+const capture = (get, isScreen) => async () => {
+  if (!navigator.mediaDevices) {
+    return status('카메라와 화면 공유는 HTTPS 또는 localhost에서만 쓸 수 있습니다.', true);
+  }
+  try {
+    status('연결 중입니다…');
+    await publish(await get(), isScreen);
+  } catch (e) {
+    status(`송출하지 못했습니다: ${e.message}`, true);
+  }
+};
+$('camera').onclick = capture(() => navigator.mediaDevices.getUserMedia({
+  audio: true, video: { width: 1280, height: 720, frameRate: 30 },
+}), false);
+$('screen').onclick = capture(() => navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }), true);
+$('stop').onclick = async () => { await unpublish(); status('송출을 중지했습니다.'); };
+addEventListener('pagehide', () => {
+  for (const s of [local, ...remote.values()]) {
+    if (s?.url) fetch(s.url, { method: 'DELETE', headers: auth(), keepalive: true });
+  }
+});
+</script>
+</body>
+</html>
