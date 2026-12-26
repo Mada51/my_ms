@@ -8,17 +8,23 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use openssl::memcmp;
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::sfu::{Answer, Role, Sfu, SfuError, StreamKey};
+use crate::auth::{Action, Auth, Denied};
+use crate::sfu::{Answer, Role, SessionInfo, Sfu, SfuError, StreamKey};
 
 const SDP: &str = "application/sdp";
 const TRICKLE: &str = "application/trickle-ice-sdpfrag";
 
-type App = State<Arc<Sfu>>;
+#[derive(Clone)]
+struct AppState {
+    sfu: Arc<Sfu>,
+    auth: Arc<Auth>,
+}
 
-pub fn router(sfu: Arc<Sfu>) -> Router {
+type App = State<AppState>;
+
+pub fn router(sfu: Arc<Sfu>, auth: Auth) -> Router {
     // 토큰은 쿠키가 아니라 Authorization 헤더로만 받으므로 모든 출처를 허용해도 안전하다.
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -44,7 +50,10 @@ pub fn router(sfu: Arc<Sfu>) -> Router {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(cors)
         .layer(middleware::from_fn(security_headers))
-        .with_state(sfu)
+        .with_state(AppState {
+            sfu,
+            auth: Arc::new(auth),
+        })
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {
@@ -60,12 +69,18 @@ async fn security_headers(request: Request, next: Next) -> Response {
 
 #[derive(Debug)]
 enum ApiError {
-    Unauthorized,
+    Denied(Denied),
     NotFound,
     MediaType,
     PreconditionFailed,
     RestartUnsupported,
     Sfu(SfuError),
+}
+
+impl From<Denied> for ApiError {
+    fn from(e: Denied) -> Self {
+        ApiError::Denied(e)
+    }
 }
 
 impl From<SfuError> for ApiError {
@@ -77,11 +92,12 @@ impl From<SfuError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {
-            ApiError::Unauthorized => {
+            ApiError::Denied(e @ Denied::Forbidden) => (StatusCode::FORBIDDEN, e.to_string()),
+            ApiError::Denied(e) => {
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::WWW_AUTHENTICATE, "Bearer")],
-                    "missing or invalid bearer token",
+                    e.to_string(),
                 )
                     .into_response();
             }
@@ -114,25 +130,11 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn authorize(sfu: &Sfu, headers: &HeaderMap, role: Role) -> Result<(), ApiError> {
-    let expected = match role {
-        Role::Publisher => &sfu.config().publish_token,
-        Role::Subscriber => &sfu.config().subscribe_token,
-    };
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim());
-    match given {
-        Some(t) if t.len() == expected.len() && memcmp::eq(t.as_bytes(), expected.as_bytes()) => {
-            Ok(())
-        }
-        _ => Err(ApiError::Unauthorized),
+fn session_action(session: &SessionInfo) -> Action<'_> {
+    Action {
+        role: session.role,
+        room: &session.key.room,
+        stream: Some(&session.key.stream),
     }
 }
 
@@ -147,25 +149,39 @@ fn require_content_type(headers: &HeaderMap, expected: &str) -> Result<(), ApiEr
 }
 
 async fn whip(
-    State(sfu): App,
+    State(app): App,
     Path((room, stream)): Path<(String, String)>,
     headers: HeaderMap,
     offer: String,
 ) -> Result<Response, ApiError> {
-    authorize(&sfu, &headers, Role::Publisher)?;
+    let action = Action {
+        role: Role::Publisher,
+        room: &room,
+        stream: Some(&stream),
+    };
+    app.auth.authorize(&headers, action)?;
     require_content_type(&headers, SDP)?;
-    Ok(created(sfu.publish(StreamKey { room, stream }, &offer)?))
+    Ok(created(
+        app.sfu.publish(StreamKey { room, stream }, &offer)?,
+    ))
 }
 
 async fn whep(
-    State(sfu): App,
+    State(app): App,
     Path((room, stream)): Path<(String, String)>,
     headers: HeaderMap,
     offer: String,
 ) -> Result<Response, ApiError> {
-    authorize(&sfu, &headers, Role::Subscriber)?;
+    let action = Action {
+        role: Role::Subscriber,
+        room: &room,
+        stream: Some(&stream),
+    };
+    app.auth.authorize(&headers, action)?;
     require_content_type(&headers, SDP)?;
-    Ok(created(sfu.subscribe(StreamKey { room, stream }, &offer)?))
+    Ok(created(
+        app.sfu.subscribe(StreamKey { room, stream }, &offer)?,
+    ))
 }
 
 fn created(answer: Answer) -> Response {
@@ -180,13 +196,14 @@ fn created(answer: Answer) -> Response {
 
 /// ICE-lite 서버는 상대 후보가 필요 없다. 연결 확인 요청에서 주소를 직접 알아낸다.
 async fn trickle(
-    State(sfu): App,
+    State(app): App,
     Path(id): Path<String>,
     headers: HeaderMap,
     fragment: String,
 ) -> Result<StatusCode, ApiError> {
-    let session = sfu.session(&id).ok_or(ApiError::NotFound)?;
-    authorize(&sfu, &headers, session.role)?;
+    let session = app.sfu.session(&id).ok_or(ApiError::NotFound)?;
+    app.auth
+        .authorize_session(&headers, session_action(&session))?;
     require_content_type(&headers, TRICKLE)?;
     match headers.get(header::IF_MATCH).map(|v| v.as_bytes()) {
         // RFC 9725: `*`는 ICE 재시작 요청이다.
@@ -199,28 +216,36 @@ async fn trickle(
 }
 
 async fn terminate(
-    State(sfu): App,
+    State(app): App,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let session = sfu.session(&id).ok_or(ApiError::NotFound)?;
-    authorize(&sfu, &headers, session.role)?;
-    sfu.close_session(&id);
+    let session = app.sfu.session(&id).ok_or(ApiError::NotFound)?;
+    app.auth
+        .authorize_session(&headers, session_action(&session))?;
+    app.sfu.close_session(&id);
     Ok(StatusCode::OK)
 }
 
 async fn streams(
-    State(sfu): App,
+    State(app): App,
     Path(room): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authorize(&sfu, &headers, Role::Subscriber)?;
-    Ok(Json(sfu.streams(&room)).into_response())
+    let action = Action {
+        role: Role::Subscriber,
+        room: &room,
+        stream: None,
+    };
+    let scope = app.auth.authorize(&headers, action)?;
+    let mut streams = app.sfu.streams(&room);
+    streams.retain(|s| scope.allows(&s.stream));
+    Ok(Json(streams).into_response())
 }
 
-async fn metrics(State(sfu): App) -> impl IntoResponse {
+async fn metrics(State(app): App) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        sfu.metrics.render(),
+        app.sfu.metrics.render(),
     )
 }
