@@ -1,14 +1,17 @@
 //! 단일 UDP 포트 다중화.
 //!
-//! STUN 요청은 USERNAME의 ufrag로, 나머지(STUN 응답 포함)는 이미 인증된 상대 주소로 세션을 찾는다.
-//! 주소는 세션이 STUN 무결성을 확인한 뒤에만 등록하므로 위조 패킷이 경로를 가로챌 수 없다.
+//! STUN 요청은 USERNAME의 ufrag로, STUN 응답은 우리가 보낸 트랜잭션 ID로, 나머지는 상대
+//! 주소로 세션을 찾는다. 주소는 세션이 STUN 무결성을 확인한 뒤에 등록하고, 다른 세션이 쓰는
+//! 주소는 그 주소가 확인 요청에 답한 뒤에만 넘겨받는다.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use openssl::error::ErrorStack;
 use parking_lot::RwLock;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -28,12 +31,14 @@ pub struct Datagram {
 }
 
 type Inbox = mpsc::Sender<Datagram>;
+type TransactionId = [u8; 12];
 
 pub struct UdpMux {
     sockets: Vec<Arc<UdpSocket>>,
     next: AtomicUsize,
     by_ufrag: RwLock<HashMap<String, Inbox>>,
     by_addr: RwLock<HashMap<SocketAddr, Inbox>>,
+    by_check: RwLock<HashMap<TransactionId, Inbox>>,
     metrics: Arc<Metrics>,
 }
 
@@ -81,6 +86,7 @@ impl UdpMux {
             next: AtomicUsize::new(0),
             by_ufrag: RwLock::default(),
             by_addr: RwLock::default(),
+            by_check: RwLock::default(),
             metrics,
         }))
     }
@@ -131,12 +137,13 @@ impl UdpMux {
             add(&self.metrics.udp_received_packets, 1);
             add(&self.metrics.udp_received_bytes, len as u64);
             let data = &buf[..len];
-            // 응답에는 USERNAME이 없다. 확인 요청을 보낸 주소는 이미 등록되어 있다.
             let inbox = match stun::Message::parse(data) {
                 Some(m) if m.kind == stun::BINDING_REQUEST => m
                     .local_ufrag()
                     .and_then(|ufrag| self.by_ufrag.read().get(ufrag).cloned()),
-                _ => self.by_addr.read().get(&from).cloned(),
+                // 응답에는 USERNAME이 없다.
+                Some(m) => self.by_check.read().get(&m.transaction).cloned(),
+                None => self.by_addr.read().get(&from).cloned(),
             };
             if let Some(inbox) = inbox {
                 let datagram = Datagram {
@@ -213,6 +220,18 @@ pub fn advertised(bound: SocketAddr, public: &[IpAddr], port: Option<u16>) -> Ve
     out
 }
 
+/// 답을 기다리는 STUN 확인 요청.
+pub struct Check {
+    mux: Arc<UdpMux>,
+    pub transaction: TransactionId,
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.mux.by_check.write().remove(&self.transaction);
+    }
+}
+
 /// 세션이 끝나면(drop) 라우팅 항목을 모두 지운다.
 pub struct Registration {
     mux: Arc<UdpMux>,
@@ -222,18 +241,51 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// STUN 무결성을 통과한 주소만 등록한다. 한 세션이 표를 채우지 못하게 개수를 제한한다.
-    pub fn add_addr(&mut self, addr: SocketAddr) {
+    /// STUN 무결성을 통과한 주소를 등록한다. 살아 있는 다른 세션이 쓰는 주소면 false를 돌려준다.
+    pub fn claim(&mut self, addr: SocketAddr) -> bool {
+        self.insert(addr, false)
+    }
+
+    /// 확인 요청에 답한 주소를 등록한다. 다른 세션이 쓰고 있었어도 넘겨받는다.
+    pub fn take_over(&mut self, addr: SocketAddr) {
+        self.insert(addr, true);
+    }
+
+    fn insert(&mut self, addr: SocketAddr, verified: bool) -> bool {
+        // 한 세션이 표를 채우지 못하게 개수를 제한한다.
         const MAX_ADDRS: usize = 16;
-        if self.addrs.contains(&addr) {
-            return;
+        match self.mux.by_addr.write().entry(addr) {
+            Entry::Occupied(e) if e.get().same_channel(&self.inbox) => return true,
+            Entry::Occupied(e) if !verified && !e.get().is_closed() => return false,
+            Entry::Occupied(mut e) => {
+                e.insert(self.inbox.clone());
+            }
+            Entry::Vacant(e) => {
+                e.insert(self.inbox.clone());
+            }
         }
+        self.addrs.retain(|a| *a != addr);
         if self.addrs.len() == MAX_ADDRS {
             let oldest = self.addrs.remove(0);
             self.release(oldest);
         }
         self.addrs.push(addr);
-        self.mux.by_addr.write().insert(addr, self.inbox.clone());
+        true
+    }
+
+    /// 확인 요청 하나를 시작한다. 돌려준 값을 버리면 응답도 더는 받지 않는다.
+    pub fn check(&self) -> Result<Check, ErrorStack> {
+        // 추측할 수 있으면 응답까지 위조할 수 있으므로 암호학적 난수를 쓴다.
+        let mut transaction = [0; 12];
+        openssl::rand::rand_bytes(&mut transaction)?;
+        self.mux
+            .by_check
+            .write()
+            .insert(transaction, self.inbox.clone());
+        Ok(Check {
+            mux: self.mux.clone(),
+            transaction,
+        })
     }
 
     /// 같은 주소를 이미 다른 세션이 이어받았으면 건드리지 않는다.
