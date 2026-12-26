@@ -139,6 +139,13 @@ fn stun_request(ufrag: &str, pwd: &str, priority: u32, nominate: bool) -> Vec<u8
     }
 }
 
+/// answer를 받은 세션의 자격 증명으로 원하는 소켓에서 요청을 보낸다.
+pub fn ping_as(answer: &str, socket: &UdpSocket, priority: u32, nominate: bool) {
+    let (ufrag, pwd) = (attribute(answer, "ice-ufrag"), attribute(answer, "ice-pwd"));
+    let request = stun_request(ufrag, pwd, priority, nominate);
+    socket.send(&request).unwrap();
+}
+
 /// 서버의 경로 확인 요청을 기다려 트랜잭션 ID를 돌려준다.
 pub fn wait_probe(socket: &UdpSocket) -> Option<[u8; 12]> {
     let mut buf = [0u8; 2048];
@@ -173,6 +180,16 @@ pub fn drain_media(socket: &UdpSocket) -> usize {
 impl Client {
     /// STUN 확인과 DTLS 핸드셰이크를 마칠 때까지 막는다.
     pub fn connect(identity: &Identity, answer: &str) -> io::Result<Client> {
+        Self::connect_from(UdpSocket::bind("127.0.0.1:0")?, false, identity, answer)
+    }
+
+    /// `in_use`이면 다른 세션이 쓰는 주소이므로 서버의 확인 요청에 먼저 답한다.
+    pub fn connect_from(
+        socket: UdpSocket,
+        in_use: bool,
+        identity: &Identity,
+        answer: &str,
+    ) -> io::Result<Client> {
         let candidate: Vec<&str> = attribute(answer, "candidate").split(' ').collect();
         let server: SocketAddr = format!("{}:{}", candidate[4], candidate[5])
             .parse()
@@ -181,7 +198,6 @@ impl Client {
             attribute(answer, "ice-ufrag").to_owned(),
             attribute(answer, "ice-pwd").to_owned(),
         );
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
         socket.connect(server)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         socket.send(&stun_request(&ufrag, &pwd, 1000, true))?;
@@ -190,6 +206,12 @@ impl Client {
         let reply = stun::Message::parse(&buf[..len]).expect("STUN reply");
         assert_eq!(reply.kind, stun::BINDING_SUCCESS);
         assert!(reply.verify(&pwd));
+        if in_use {
+            let probe = wait_probe(&socket).expect("probe for an address in use");
+            answer_probe(&socket, &probe, CLIENT_PWD);
+            // 이 클라이언트는 ClientHello를 재전송하지 않으므로 서버가 응답을 처리할 틈을 준다.
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         let mut ctx = SslContext::builder(SslMethod::dtls()).unwrap();
         ctx.set_certificate(&identity.cert).unwrap();

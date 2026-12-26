@@ -1,7 +1,8 @@
 //! 세션 하나의 ICE-lite + DTLS + SRTP 전송 계층.
 //!
 //! 미디어는 상대가 받고 있다고 확인된 주소로만 보낸다. 첫 경로는 DTLS 핸드셰이크가 그
-//! 확인을 겸하고(서버의 응답을 받지 못하면 끝낼 수 없다), 이후 바뀌는 경로는 STUN으로 확인한다.
+//! 확인을 겸하고(서버의 응답을 받지 못하면 끝낼 수 없다), 이후 바뀌는 경로와 다른 세션이
+//! 쓰고 있는 주소는 STUN으로 확인한다.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
 
-use super::udp::{Datagram, Registration};
+use super::udp::{Check, Datagram, Registration};
 use crate::proto::dtls::{DatagramSink, DtlsError, DtlsEvent, DtlsServer, SrtpPair};
 use crate::proto::{rtp, stun};
 
@@ -48,7 +49,7 @@ struct Path {
 struct Probe {
     addr: SocketAddr,
     priority: u32,
-    transaction: [u8; 12],
+    check: Check,
     sent: u32,
     next: Instant,
 }
@@ -155,13 +156,14 @@ impl Transport {
     }
 
     fn on_request(&mut self, msg: &stun::Message, from: SocketAddr, now: Instant) {
-        self.registration.add_addr(from);
+        let ours = self.registration.claim(from);
         let reply = stun::binding_success(&msg.transaction, from, &self.password);
         self.sink.send(&reply, from);
 
         let priority = msg.priority.unwrap_or(0);
         match &mut self.path {
-            None => self.select(from, priority, now),
+            None if ours => self.select(from, priority, now),
+            None => self.probe(from, priority, now),
             Some(path) if path.addr == from => {
                 path.last_seen = now;
                 path.priority = priority;
@@ -203,17 +205,15 @@ impl Transport {
         if self.probes.len() == MAX_PROBES {
             self.probes.remove(0);
         }
-        // 추측할 수 있으면 응답까지 위조할 수 있으므로 암호학적 난수를 쓴다.
-        let mut transaction = [0; 12];
-        if let Err(e) = openssl::rand::rand_bytes(&mut transaction) {
-            debug!(error = %e, "cannot create a path probe");
-            return;
-        }
+        let check = match self.registration.check() {
+            Ok(check) => check,
+            Err(e) => return debug!(error = %e, "cannot create a path probe"),
+        };
         debug!(%addr, "probing a new media path");
         self.probes.push(Probe {
             addr,
             priority,
-            transaction,
+            check,
             sent: 0,
             next: now,
         });
@@ -229,9 +229,12 @@ impl Transport {
                 debug!(addr = %probe.addr, "media path did not answer");
                 return false;
             }
-            let check =
-                stun::binding_check(&probe.transaction, &self.peer.username, &self.peer.password);
-            self.sink.send(&check, probe.addr);
+            let request = stun::binding_check(
+                &probe.check.transaction,
+                &self.peer.username,
+                &self.peer.password,
+            );
+            self.sink.send(&request, probe.addr);
             probe.next = now + PROBE_INTERVAL * (1 << probe.sent);
             probe.sent += 1;
             true
@@ -242,10 +245,11 @@ impl Transport {
         let found = self
             .probes
             .iter()
-            .position(|p| p.addr == from && p.transaction == msg.transaction);
+            .position(|p| p.addr == from && p.check.transaction == msg.transaction);
         let Some(probe) = found.map(|i| self.probes.remove(i)) else {
             return;
         };
+        self.registration.take_over(from);
         // 확인하는 사이에 기존 경로가 살아났거나 더 좋은 경로로 옮겼을 수 있다.
         if self.prefers(probe.priority, now) {
             self.select(from, probe.priority, now);

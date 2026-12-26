@@ -186,3 +186,41 @@ async fn requests_from_another_address_do_not_keep_the_old_path_alive() {
     }
     assert!(sfu.session(&id).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_session_cannot_claim_an_address_in_use() {
+    let sfu = server(&[]);
+    let (mut publisher, mut subscriber) = playing(&sfu);
+    let (_, connected) = subscribe(&sfu, "a");
+    let pending = sfu
+        .subscribe(key("a"), &Identity::new().offer("recvonly"))
+        .unwrap();
+
+    // 송출자의 주소에서 다른 두 세션의 요청이 온 것처럼 보낸다. 확인 요청에는 답하지 않는다.
+    connected.ping(&publisher.socket, 2000, true);
+    ping_as(&pending.sdp, &publisher.socket, 2000, true);
+    std::thread::sleep(Duration::from_millis(100));
+
+    publisher.send_video(3, 6000, false, b"still here");
+    let (_, _, payload) = subscriber.wait_for(video).expect("publisher keeps flowing");
+    assert_eq!(payload[2..], *b"still here");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_address_moves_to_the_session_that_answers() {
+    let sfu = server(&[]);
+    let (old, publisher) = publish(&sfu, "a");
+    let socket = publisher.socket.try_clone().unwrap();
+    drop(publisher);
+
+    // 이전 세션이 만료되기 전에 같은 주소로 새 세션을 맺는다.
+    let id = Identity::new();
+    let answer = sfu.publish(key("b"), &id.offer("sendonly")).unwrap();
+    let mut publisher = Client::connect_from(socket, true, &id, &answer.sdp).unwrap();
+    assert!(sfu.session(&old).is_some());
+    publisher.send_video(1, 0, false, b"early");
+    subscribe(&sfu, "b");
+    publisher
+        .wait_for(pli)
+        .expect("media reaches the new session");
+}
