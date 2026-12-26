@@ -1,6 +1,7 @@
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use my_ms::{config::Config, http, sfu::Sfu};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -10,7 +11,18 @@ async fn main() -> std::io::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    let config = Config::parse();
+    let mut config = Config::parse();
+    let open = config.check_access().unwrap_or_else(|message| {
+        Config::command()
+            .error(ErrorKind::MissingRequiredArgument, message)
+            .exit()
+    });
+    if !open.is_empty() {
+        warn!(
+            missing = open.join(", "),
+            "anonymous access is enabled for the features whose token is missing"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(config.http_bind).await?;
     let sfu = Sfu::start(config)?;
     info!(http = %listener.local_addr()?, "signaling ready");
