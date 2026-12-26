@@ -84,6 +84,7 @@ sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
 - **세션마다 액터(tokio 태스크) 하나**가 상태를 독점해 핫패스에 잠금이 거의 없습니다. 느린 시청자는 자기 큐에서만 패킷을 잃고 다른 시청자에게 영향을 주지 않습니다.
 - **페이로드는 `Arc`로 공유**합니다. 재전송 캐시도 참조만 보관하므로 시청자당 메모리가 작습니다. 시청자마다 드는 비용은 헤더 재작성과 SRTP 암호화입니다.
 - **지터 버퍼가 없습니다.** 도착 즉시 전달하고 순서 복원은 시청자가 합니다.
+- **미디어는 확인된 주소로만 보냅니다.** 클라이언트의 주소가 바뀌면 서버가 STUN 요청을 보내고, 올바른 응답을 받은 뒤에 경로를 옮깁니다.
 - **레이어 전환**은 키프레임 경계에서 일어나며, 시퀀스, 타임스탬프, VP8 picture ID를 이어 붙여 디코더에는 스트림 하나로 보입니다.
 
 | 경로 | 역할 |
@@ -107,7 +108,7 @@ npm install --prefix e2e && npx --prefix e2e playwright install chromium
 cargo build --release && node e2e/run.mjs
 ```
 
-`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목을 시험합니다. PR과 `main` 푸시마다 GitHub Actions가 둘 다 실행합니다.
+`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목, 주소 변경을 시험합니다. PR과 `main` 푸시마다 GitHub Actions가 둘 다 실행합니다.
 
 부하 측정 도구의 인자는 구독자 수, kbps, 초입니다.
 

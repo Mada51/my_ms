@@ -1,6 +1,6 @@
 //! 단일 UDP 포트 다중화.
 //!
-//! STUN은 USERNAME의 ufrag로, 나머지는 이미 인증된 상대 주소로 세션을 찾는다.
+//! STUN 요청은 USERNAME의 ufrag로, 나머지(STUN 응답 포함)는 이미 인증된 상대 주소로 세션을 찾는다.
 //! 주소는 세션이 STUN 무결성을 확인한 뒤에만 등록하므로 위조 패킷이 경로를 가로챌 수 없다.
 
 use std::collections::HashMap;
@@ -131,12 +131,12 @@ impl UdpMux {
             add(&self.metrics.udp_received_packets, 1);
             add(&self.metrics.udp_received_bytes, len as u64);
             let data = &buf[..len];
-            let inbox = if stun::is_stun(data) {
-                stun::Message::parse(data)
-                    .and_then(|m| m.local_ufrag())
-                    .and_then(|ufrag| self.by_ufrag.read().get(ufrag).cloned())
-            } else {
-                self.by_addr.read().get(&from).cloned()
+            // 응답에는 USERNAME이 없다. 확인 요청을 보낸 주소는 이미 등록되어 있다.
+            let inbox = match stun::Message::parse(data) {
+                Some(m) if m.kind == stun::BINDING_REQUEST => m
+                    .local_ufrag()
+                    .and_then(|ufrag| self.by_ufrag.read().get(ufrag).cloned()),
+                _ => self.by_addr.read().get(&from).cloned(),
             };
             if let Some(inbox) = inbox {
                 let datagram = Datagram {

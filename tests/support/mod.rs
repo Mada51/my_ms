@@ -23,6 +23,7 @@ use srtp::openssl::{InboundSession, OutboundSession, session_pair};
 
 pub const VIDEO_PT: u8 = 96;
 pub const RTX_PT: u8 = 97;
+const CLIENT_PWD: &str = "clientclientclientclient";
 
 pub fn server(args: &[&str]) -> Arc<Sfu> {
     let base = ["my_ms", "--udp-bind", "127.0.0.1:0", "--udp-sockets", "2"];
@@ -68,7 +69,7 @@ impl Identity {
             "t=0 0",
             "a=group:BUNDLE 0",
             "a=ice-ufrag:cli",
-            "a=ice-pwd:clientclientclientclient",
+            &format!("a=ice-pwd:{CLIENT_PWD}"),
             &format!("a=fingerprint:sha-256 {}", hex.join(":")),
             "a=setup:actpass",
             &format!("m=video 9 UDP/TLS/RTP/SAVPF {VIDEO_PT} {RTX_PT}"),
@@ -127,12 +128,46 @@ fn attribute<'a>(sdp: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {name} in\n{sdp}"))
 }
 
-pub fn stun_request(ufrag: &str, pwd: &str) -> Vec<u8> {
-    stun::Builder::new(stun::BINDING_REQUEST, &[9; 12])
+fn stun_request(ufrag: &str, pwd: &str, priority: u32, nominate: bool) -> Vec<u8> {
+    let request = stun::Builder::new(stun::BINDING_REQUEST, &[9; 12])
         .attr(stun::ATTR_USERNAME, format!("{ufrag}:cli").as_bytes())
-        .attr(stun::ATTR_PRIORITY, &1000u32.to_be_bytes())
-        .attr(stun::ATTR_USE_CANDIDATE, &[])
-        .finish(pwd)
+        .attr(stun::ATTR_PRIORITY, &priority.to_be_bytes());
+    if nominate {
+        request.attr(stun::ATTR_USE_CANDIDATE, &[]).finish(pwd)
+    } else {
+        request.finish(pwd)
+    }
+}
+
+/// 서버의 경로 확인 요청을 기다려 트랜잭션 ID를 돌려준다.
+pub fn wait_probe(socket: &UdpSocket) -> Option<[u8; 12]> {
+    let mut buf = [0u8; 2048];
+    while let Ok(len) = socket.recv(&mut buf) {
+        if let Some(msg) = stun::Message::parse(&buf[..len])
+            && msg.kind == stun::BINDING_REQUEST
+        {
+            assert!(msg.verify(CLIENT_PWD), "probe uses the client's password");
+            assert_eq!(msg.local_ufrag(), Some("cli"));
+            return Some(msg.transaction);
+        }
+    }
+    None
+}
+
+pub fn answer_probe(socket: &UdpSocket, transaction: &[u8; 12], pwd: &str) {
+    let mapped = socket.peer_addr().unwrap();
+    let reply = stun::binding_success(transaction, mapped, pwd);
+    socket.send(&reply).unwrap();
+}
+
+/// 지금까지 도착한 SRTP/SRTCP 패킷 수.
+pub fn drain_media(socket: &UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut count = 0;
+    while let Ok(len) = socket.recv(&mut buf) {
+        count += (len > 0 && (128..192).contains(&buf[0])) as usize;
+    }
+    count
 }
 
 impl Client {
@@ -149,7 +184,7 @@ impl Client {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         socket.connect(server)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        socket.send(&stun_request(&ufrag, &pwd))?;
+        socket.send(&stun_request(&ufrag, &pwd, 1000, true))?;
         let mut buf = [0u8; 2048];
         let len = socket.recv(&mut buf)?;
         let reply = stun::Message::parse(&buf[..len]).expect("STUN reply");
@@ -182,8 +217,24 @@ impl Client {
         })
     }
 
-    pub fn keepalive(&self) {
-        let _ = self.socket.send(&stun_request(&self.ufrag, &self.pwd));
+    pub fn password(&self) -> &'static str {
+        CLIENT_PWD
+    }
+
+    /// 새 주소에서 같은 ICE 자격 증명으로 요청을 보낸다.
+    pub fn knock(&self, priority: u32, nominate: bool) -> UdpSocket {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(self.socket.peer_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        self.ping(&socket, priority, nominate);
+        socket
+    }
+
+    pub fn ping(&self, socket: &UdpSocket, priority: u32, nominate: bool) {
+        let request = stun_request(&self.ufrag, &self.pwd, priority, nominate);
+        socket.send(&request).unwrap();
     }
 
     /// 1바이트 디스크립터를 가진 VP8 패킷을 보낸다.

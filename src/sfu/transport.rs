@@ -1,4 +1,7 @@
 //! 세션 하나의 ICE-lite + DTLS + SRTP 전송 계층.
+//!
+//! 미디어는 상대가 받고 있다고 확인된 주소로만 보낸다. 첫 경로는 DTLS 핸드셰이크가 그
+//! 확인을 겸하고(서버의 응답을 받지 못하면 끝낼 수 없다), 이후 바뀌는 경로는 STUN으로 확인한다.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,6 +15,11 @@ use crate::proto::{rtp, stun};
 
 /// 선택된 경로가 이 시간 동안 조용하면 우선순위가 낮은 경로로도 옮긴다.
 const PATH_SILENCE: Duration = Duration::from_secs(3);
+
+/// 경로 확인 요청의 첫 재전송 간격. 보낼 때마다 두 배로 늘린다.
+const PROBE_INTERVAL: Duration = Duration::from_millis(100);
+const PROBE_ATTEMPTS: u32 = 5;
+const MAX_PROBES: usize = 4;
 
 pub enum Incoming {
     Nothing,
@@ -36,13 +44,30 @@ struct Path {
     last_seen: Instant,
 }
 
+/// 옮겨 갈 주소가 응답하는지 확인하는 중인 요청.
+struct Probe {
+    addr: SocketAddr,
+    priority: u32,
+    transaction: [u8; 12],
+    sent: u32,
+    next: Instant,
+}
+
+/// STUN 요청에 쓰는 상대의 ICE 자격 증명. `username`은 `상대:우리` 순서다.
+pub struct PeerIce {
+    pub username: String,
+    pub password: String,
+}
+
 pub struct Transport {
     password: String,
+    peer: PeerIce,
     registration: Registration,
     sink: Arc<dyn DatagramSink>,
     dtls: DtlsServer,
     srtp: Option<SrtpPair>,
     path: Option<Path>,
+    probes: Vec<Probe>,
     started: Instant,
     last_consent: Instant,
     timeout: Duration,
@@ -51,6 +76,7 @@ pub struct Transport {
 impl Transport {
     pub fn new(
         password: String,
+        peer: PeerIce,
         registration: Registration,
         sink: Arc<dyn DatagramSink>,
         dtls: DtlsServer,
@@ -59,11 +85,13 @@ impl Transport {
     ) -> Self {
         Transport {
             password,
+            peer,
             registration,
             sink,
             dtls,
             srtp: None,
             path: None,
+            probes: Vec::new(),
             started: now,
             last_consent: now,
             timeout,
@@ -117,37 +145,110 @@ impl Transport {
         let Some(msg) = stun::Message::parse(data) else {
             return;
         };
-        if msg.kind != stun::BINDING_REQUEST || !msg.verify(&self.password) {
-            debug!(%from, "ignoring unauthenticated STUN message");
-            return;
+        match msg.kind {
+            stun::BINDING_REQUEST if msg.verify(&self.password) => self.on_request(&msg, from, now),
+            stun::BINDING_SUCCESS if msg.verify(&self.peer.password) => {
+                self.on_probe_reply(&msg, from, now)
+            }
+            _ => debug!(%from, "ignoring unauthenticated STUN message"),
         }
-        self.last_consent = now;
+    }
+
+    fn on_request(&mut self, msg: &stun::Message, from: SocketAddr, now: Instant) {
         self.registration.add_addr(from);
         let reply = stun::binding_success(&msg.transaction, from, &self.password);
         self.sink.send(&reply, from);
 
         let priority = msg.priority.unwrap_or(0);
-        let select = match &mut self.path {
-            None => true,
+        match &mut self.path {
+            None => self.select(from, priority, now),
             Some(path) if path.addr == from => {
                 path.last_seen = now;
                 path.priority = priority;
-                false
+                // 다른 주소의 요청은 이 경로로 계속 받겠다는 동의가 아니다 (RFC 7675).
+                self.last_consent = now;
             }
-            // 브라우저는 여러 경로에 동시에 USE-CANDIDATE를 붙일 수 있어 우선순위로 고른다.
-            Some(path) => {
-                msg.use_candidate
-                    && (priority > path.priority || now - path.last_seen > PATH_SILENCE)
+            Some(_) => {
+                if msg.use_candidate && self.prefers(priority, now) {
+                    self.probe(from, priority, now);
+                }
             }
+        }
+    }
+
+    /// 브라우저는 여러 경로에 동시에 USE-CANDIDATE를 붙일 수 있어 우선순위로 고른다.
+    fn prefers(&self, priority: u32, now: Instant) -> bool {
+        self.path
+            .as_ref()
+            .is_none_or(|p| priority > p.priority || now - p.last_seen > PATH_SILENCE)
+    }
+
+    fn select(&mut self, addr: SocketAddr, priority: u32, now: Instant) {
+        info!(from = %addr, "selected media path");
+        self.path = Some(Path {
+            addr,
+            priority,
+            last_seen: now,
+        });
+        self.last_consent = now;
+        self.dtls.set_peer(addr);
+    }
+
+    /// 출발지 주소는 위조할 수 있으므로, 옮기기 전에 그 주소가 응답하는지 확인한다.
+    fn probe(&mut self, addr: SocketAddr, priority: u32, now: Instant) {
+        if let Some(probe) = self.probes.iter_mut().find(|p| p.addr == addr) {
+            probe.priority = priority;
+            return;
+        }
+        if self.probes.len() == MAX_PROBES {
+            self.probes.remove(0);
+        }
+        // 추측할 수 있으면 응답까지 위조할 수 있으므로 암호학적 난수를 쓴다.
+        let mut transaction = [0; 12];
+        if let Err(e) = openssl::rand::rand_bytes(&mut transaction) {
+            debug!(error = %e, "cannot create a path probe");
+            return;
+        }
+        debug!(%addr, "probing a new media path");
+        self.probes.push(Probe {
+            addr,
+            priority,
+            transaction,
+            sent: 0,
+            next: now,
+        });
+        self.send_probes(now);
+    }
+
+    fn send_probes(&mut self, now: Instant) {
+        self.probes.retain_mut(|probe| {
+            if now < probe.next {
+                return true;
+            }
+            if probe.sent == PROBE_ATTEMPTS {
+                debug!(addr = %probe.addr, "media path did not answer");
+                return false;
+            }
+            let check =
+                stun::binding_check(&probe.transaction, &self.peer.username, &self.peer.password);
+            self.sink.send(&check, probe.addr);
+            probe.next = now + PROBE_INTERVAL * (1 << probe.sent);
+            probe.sent += 1;
+            true
+        });
+    }
+
+    fn on_probe_reply(&mut self, msg: &stun::Message, from: SocketAddr, now: Instant) {
+        let found = self
+            .probes
+            .iter()
+            .position(|p| p.addr == from && p.transaction == msg.transaction);
+        let Some(probe) = found.map(|i| self.probes.remove(i)) else {
+            return;
         };
-        if select {
-            info!(%from, "selected media path");
-            self.path = Some(Path {
-                addr: from,
-                priority,
-                last_seen: now,
-            });
-            self.dtls.set_peer(from);
+        // 확인하는 사이에 기존 경로가 살아났거나 더 좋은 경로로 옮겼을 수 있다.
+        if self.prefers(probe.priority, now) {
+            self.select(from, probe.priority, now);
         }
     }
 
@@ -161,6 +262,7 @@ impl Transport {
         if now - since > self.timeout {
             return Err(Closed::Timeout);
         }
+        self.send_probes(now);
         if self.srtp.is_none() && self.path.is_some() {
             let event = self.dtls.drive()?;
             return self.on_dtls(event);

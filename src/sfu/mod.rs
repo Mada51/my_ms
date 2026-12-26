@@ -31,7 +31,7 @@ use crate::proto::{random_token, random_u32};
 use publisher::Publisher;
 use source::{Source, Subscription, Track};
 use subscriber::Subscriber;
-use transport::{Closed, Incoming, Transport};
+use transport::{Closed, Incoming, PeerIce, Transport};
 use udp::{Datagram, UdpMux};
 
 pub use source::StreamKey;
@@ -357,6 +357,10 @@ impl Sfu {
         let dtls = DtlsServer::new(&self.identity, offer.fingerprint.clone(), sink.clone())?;
         let transport = Transport::new(
             ice_pwd.clone(),
+            PeerIce {
+                username: format!("{}:{ice_ufrag}", offer.ice_ufrag),
+                password: offer.ice_pwd.clone(),
+            },
             self.mux.register(&ice_ufrag, tx),
             sink,
             dtls,

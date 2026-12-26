@@ -172,8 +172,8 @@ impl Offer {
         let all = || std::iter::once(&session).chain(&sections);
         let find = |f: fn(&Section) -> Option<String>| all().find_map(f);
         let offer = Offer {
-            ice_ufrag: find(|s| s.ufrag.clone()).ok_or(SdpError::Malformed("no ice-ufrag"))?,
-            ice_pwd: find(|s| s.pwd.clone()).ok_or(SdpError::Malformed("no ice-pwd"))?,
+            ice_ufrag: credential(find(|s| s.ufrag.clone()), "bad ice-ufrag")?,
+            ice_pwd: credential(find(|s| s.pwd.clone()), "bad ice-pwd")?,
             fingerprint: all()
                 .find_map(|s| s.fingerprint.clone())
                 .ok_or(SdpError::Unsupported("no SHA-2 fingerprint"))?,
@@ -535,6 +535,13 @@ impl Media {
     }
 }
 
+/// ufrag는 우리가 보내는 STUN 요청에 실리므로 표준 상한(RFC 8839 5.4)을 넘으면 거절한다.
+fn credential(value: Option<String>, error: &'static str) -> Result<String, SdpError> {
+    value
+        .filter(|v| (1..=256).contains(&v.len()))
+        .ok_or(SdpError::Malformed(error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +646,20 @@ mod tests {
         let media = Offer::parse(&sdp).unwrap().accept_publisher();
         assert_eq!(media[0].rtx_payload_type, Some(97));
         assert!(media[0].nack && !media[0].twcc && media[0].layers.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_or_oversized_ice_credentials() {
+        let offer = include_str!("../../tests/data/chrome_simulcast_offer.sdp");
+        let with = |ufrag: &str| {
+            let lines = offer.lines().map(|l| match l.starts_with("a=ice-ufrag:") {
+                true => format!("a=ice-ufrag:{ufrag}\r\n"),
+                false => format!("{l}\r\n"),
+            });
+            Offer::parse(&lines.collect::<String>())
+        };
+        assert!(with(&"a".repeat(256)).is_ok());
+        assert!(with(&"a".repeat(257)).is_err());
+        assert!(with("").is_err());
     }
 }

@@ -122,3 +122,67 @@ async fn rejects_missing_streams_and_bad_names() {
     let direction = sfu.publish(key("a"), &id.offer("recvonly"));
     assert!(matches!(direction, Err(SfuError::NoCompatibleMedia)));
 }
+
+/// 첫 키프레임까지 받은 송출자와 시청자.
+fn playing(sfu: &std::sync::Arc<my_ms::sfu::Sfu>) -> (Client, Client) {
+    let (_, mut publisher) = publish(sfu, "a");
+    publisher.send_video(1, 0, false, b"early");
+    let (_, mut subscriber) = subscribe(sfu, "a");
+    publisher.wait_for(pli).expect("PLI for the new subscriber");
+    publisher.send_video(2, 3000, true, b"key");
+    subscriber.wait_for(video).expect("first frame");
+    (publisher, subscriber)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_moves_to_a_new_address_that_answers() {
+    let sfu = server(&[]);
+    let (mut publisher, mut subscriber) = playing(&sfu);
+
+    let new = subscriber.knock(2000, true);
+    let probe = wait_probe(&new).expect("probe to the new address");
+    answer_probe(&new, &probe, subscriber.password());
+    std::thread::sleep(Duration::from_millis(50));
+
+    let old = std::mem::replace(&mut subscriber.socket, new);
+    old.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    drain_media(&old);
+    publisher.send_video(3, 6000, false, b"moved");
+    let (_, _, payload) = subscriber.wait_for(video).expect("media on the new path");
+    assert_eq!(payload[2..], *b"moved");
+    assert_eq!(drain_media(&old), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_never_goes_to_an_address_that_does_not_answer() {
+    let sfu = server(&[]);
+    let (mut publisher, mut subscriber) = playing(&sfu);
+
+    let silent = subscriber.knock(2000, true);
+    let probe = wait_probe(&silent).expect("probe to the new address");
+    // 트랜잭션이나 비밀번호가 틀린 응답, 다른 주소에서 온 응답은 확인으로 치지 않는다.
+    answer_probe(&silent, &[7; 12], subscriber.password());
+    answer_probe(&silent, &probe, "wrong password");
+    answer_probe(&subscriber.socket, &probe, subscriber.password());
+    std::thread::sleep(Duration::from_millis(50));
+
+    for seq in 3..13 {
+        publisher.send_video(seq, 3000 * u32::from(seq), false, b"stay");
+        let (_, _, payload) = subscriber.wait_for(video).expect("media on the old path");
+        assert_eq!(payload[2..], *b"stay");
+    }
+    assert_eq!(drain_media(&silent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_from_another_address_do_not_keep_the_old_path_alive() {
+    let sfu = server(&["--ice-timeout", "5"]);
+    let (id, publisher) = publish(&sfu, "a");
+    let other = publisher.knock(1, false);
+    for _ in 0..11 {
+        publisher.ping(&other, 1, false);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(sfu.session(&id).is_none());
+}
