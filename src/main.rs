@@ -1,6 +1,6 @@
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
-use my_ms::{config::Config, http, sfu::Sfu};
+use my_ms::{auth::Auth, config::Config, http, sfu::Sfu};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -23,12 +23,17 @@ async fn main() -> std::io::Result<()> {
             "anonymous access is enabled for the features whose token is missing"
         );
     }
+    let auth = Auth::new(&config).unwrap_or_else(|message| {
+        Config::command()
+            .error(ErrorKind::InvalidValue, message)
+            .exit()
+    });
     let listener = tokio::net::TcpListener::bind(config.http_bind).await?;
     let sfu = Sfu::start(config)?;
     info!(http = %listener.local_addr()?, "signaling ready");
 
     let stopping = sfu.clone();
-    axum::serve(listener, http::router(sfu))
+    axum::serve(listener, http::router(sfu, auth))
         .with_graceful_shutdown(async move {
             stop_signal().await;
             info!("shutting down");

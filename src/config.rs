@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use clap::Parser;
 use clap::builder::BoolishValueParser;
@@ -34,7 +35,15 @@ pub struct Config {
     #[arg(long, env = "MS_SUBSCRIBE_TOKEN", hide_env_values = true)]
     pub subscribe_token: Option<String>,
 
-    /// 토큰이 없는 송출이나 시청을 누구에게나 허용한다. 지정하지 않으면 두 토큰이 모두 필요하다
+    /// 방·스트림별 JWT를 검증할 공개키 PEM 파일 (P-256, Ed25519, RSA). 여러 개를 이어 붙일 수 있다
+    #[arg(long, env = "MS_JWT_PUBLIC_KEY_FILE")]
+    pub jwt_public_key_file: Option<PathBuf>,
+
+    /// JWT의 `aud`에 있어야 하는 값. 지정하지 않으면 `aud`가 있는 토큰을 거절한다
+    #[arg(long, env = "MS_JWT_AUDIENCE", requires = "jwt_public_key_file")]
+    pub jwt_audience: Option<String>,
+
+    /// 토큰이 없는 송출이나 시청을 누구에게나 허용한다. 지정하지 않으면 JWT 공개키나 두 토큰이 필요하다
     #[arg(long, env = "MS_ALLOW_ANONYMOUS", value_parser = BoolishValueParser::new())]
     pub allow_anonymous: bool,
 
@@ -67,12 +76,14 @@ impl Config {
                 open.push(name);
             }
         }
-        if open.is_empty() || self.allow_anonymous {
+        if self.allow_anonymous {
             Ok(open)
+        } else if open.is_empty() || self.jwt_public_key_file.is_some() {
+            Ok(Vec::new())
         } else {
             Err(format!(
                 "{} not set, so anyone could use this server.\n\
-                 Set the missing token, or pass --allow-anonymous to allow it.",
+                 Set the missing token or MS_JWT_PUBLIC_KEY_FILE, or pass --allow-anonymous to allow it.",
                 open.join(" and ")
             ))
         }
@@ -102,6 +113,7 @@ mod tests {
 
         let allowed = [&publish[..], &["--allow-anonymous"]].concat();
         assert_eq!(check(&allowed).1, Ok(vec!["MS_SUBSCRIBE_TOKEN"]));
+        assert_eq!(check(&["--jwt-public-key-file", "k"]).1, Ok(vec![]));
     }
 
     #[test]

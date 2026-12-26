@@ -5,14 +5,18 @@
 // Playwright가 필요하다. 미디어는 UDP 중계기를 거치게 해서 손실과 대역폭 제한을 넣는다.
 import { spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const BIN = process.env.MS_BIN ?? new URL('../target/release/my_ms', import.meta.url).pathname;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// 여러 개를 동시에 돌려도 겹치지 않도록 프로세스마다 포트 24개(시나리오 8개분)를 쓴다.
-let nextPort = 20000 + (process.pid % 500) * 24;
+// 여러 개를 동시에 돌려도 겹치지 않도록 프로세스마다 포트 30개(시나리오 10개분)를 쓴다.
+let nextPort = 20000 + (process.pid % 400) * 30;
 
 /** 클라이언트마다 별도 소켓으로 서버와 잇는 UDP 중계기. `net`을 바꾸면 즉시 적용된다. */
 function relay(port, target, net) {
@@ -263,6 +267,48 @@ scenarios.lifecycle = () => withServer(['--publish-token', 'secret', '--subscrib
   assert.deepEqual(errors, []);
   console.log('  인증, 데모 페이지 양방향 통화, 송출 중지 전파, 정상 종료 확인');
 });
+
+// 서버와 무관한 구현(Node)으로 발급한 토큰을 데모 페이지에서 쓴다. 각자 자기 이름으로만 송출할 수 있다.
+scenarios.jwt = async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const issue = (claims) => {
+    const body = `${encode({ alg: 'ES256', typ: 'JWT' })}.${encode({ exp: Date.now() / 1000 + 300, ...claims })}`;
+    return `${body}.${sign('sha256', body, { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'my_ms-'));
+  const pem = join(dir, 'jwt.pem');
+  writeFileSync(pem, publicKey.export({ type: 'spki', format: 'pem' }));
+  try {
+    await withServer(['--jwt-public-key-file', pem, '--jwt-audience', 'my_ms'], {}, async ({ url, browser }) => {
+      const token = (name) => issue({ aud: 'my_ms', room: 'demo', publish: name, subscribe: '*' });
+      const pages = [];
+      for (const name of ['alice', 'bob']) {
+        const page = await browser.newPage();
+        await page.goto(`${url}/?room=demo&name=${name}`);
+        await page.fill('#token', token(name));
+        await page.click('#join');
+        await page.click('#camera');
+        pages.push(page);
+      }
+      for (const page of pages) {
+        await page.waitForFunction(() => {
+          const v = [...document.querySelectorAll('video')];
+          return v.length === 2 && v.every((e) => e.videoWidth > 0 && e.currentTime > 1);
+        }, null, { timeout: 20_000 });
+      }
+      const status = async (path, bearer) => (await fetch(`${url}${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/sdp', Authorization: `Bearer ${bearer}` }, body: 'v=0',
+      })).status;
+      assert.equal(await status('/whip/demo/bob', token('alice')), 403);
+      assert.equal(await status('/whep/other/bob', token('alice')), 403);
+      assert.equal(await status('/whip/demo/alice', issue({ aud: 'other', room: 'demo', publish: '*' })), 401);
+      console.log('  Node가 발급한 ES256 토큰으로 양방향 통화, 다른 스트림·방·대상 거절 확인');
+    });
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+};
 
 const names = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(scenarios);
 let failed = 0;

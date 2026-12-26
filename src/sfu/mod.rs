@@ -76,6 +76,7 @@ pub struct Answer {
 #[derive(Clone)]
 pub struct SessionInfo {
     pub role: Role,
+    pub key: StreamKey,
     pub etag: String,
     token: CancellationToken,
 }
@@ -163,7 +164,8 @@ impl Sfu {
             sfu: self.clone(),
             source: source.clone(),
         };
-        let answer = self.answer(&offer, &media, None, &session, Role::Publisher, &token);
+        let info = session.info(Role::Publisher, &key, &token);
+        let answer = self.answer(&offer, &media, None, &session, info);
         let guard = (guard, self.track_session(&answer, Role::Publisher));
 
         let span = info_span!("publisher", room = key.room, stream = key.stream);
@@ -227,14 +229,8 @@ impl Sfu {
             .collect();
         let token = source.token.child_token();
         let mut session = self.prepare(&offer, SUBSCRIBER_INBOX)?;
-        let answer = self.answer(
-            &offer,
-            &media,
-            Some(&ids),
-            &session,
-            Role::Subscriber,
-            &token,
-        );
+        let info = session.info(Role::Subscriber, &key, &token);
+        let answer = self.answer(&offer, &media, Some(&ids), &session, info);
         let guard = self.track_session(&answer, Role::Subscriber);
 
         let span = info_span!(
@@ -381,8 +377,7 @@ impl Sfu {
         media: &[Media],
         send: Option<&[SendIds]>,
         session: &Pending,
-        role: Role,
-        token: &CancellationToken,
+        info: SessionInfo,
     ) -> Answer {
         let sdp = sdp::answer(
             offer,
@@ -398,15 +393,8 @@ impl Sfu {
         );
         // ID는 세션을 지울 수 있는 권한이므로 추측할 수 없어야 한다.
         let session_id = random_token(32);
-        let etag = format!("\"{}\"", session.ice_ufrag);
-        self.sessions.write().insert(
-            session_id.clone(),
-            SessionInfo {
-                role,
-                etag: etag.clone(),
-                token: token.clone(),
-            },
-        );
+        let etag = info.etag.clone();
+        self.sessions.write().insert(session_id.clone(), info);
         Answer {
             session_id,
             etag,
@@ -430,6 +418,17 @@ struct Pending {
     inbox: mpsc::Receiver<Datagram>,
     ice_ufrag: String,
     ice_pwd: String,
+}
+
+impl Pending {
+    fn info(&self, role: Role, key: &StreamKey, token: &CancellationToken) -> SessionInfo {
+        SessionInfo {
+            role,
+            key: key.clone(),
+            etag: format!("\"{}\"", self.ice_ufrag),
+            token: token.clone(),
+        }
+    }
 }
 
 /// 태스크가 어떤 식으로 끝나든(패닉 포함) 레지스트리에서 빠지게 한다.
