@@ -43,6 +43,10 @@ pub struct Config {
     #[arg(long, env = "MS_JWT_AUDIENCE", requires = "jwt_public_key_file")]
     pub jwt_audience: Option<String>,
 
+    /// 관리용 API(/admin)의 Bearer 토큰. 지정하지 않으면 관리용 API가 꺼진다
+    #[arg(long, env = "MS_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
+
     /// 토큰이 없는 송출이나 시청을 누구에게나 허용한다. 지정하지 않으면 JWT 공개키나 두 토큰이 필요하다
     #[arg(long, env = "MS_ALLOW_ANONYMOUS", value_parser = BoolishValueParser::new())]
     pub allow_anonymous: bool,
@@ -64,14 +68,13 @@ impl Config {
     /// 설정 파일의 빈 값(`MS_PUBLISH_TOKEN=`)이 빈 토큰으로 인증을 통과시키지 않게 한다.
     /// 인증 없이 열리는 기능을 돌려주며, 허용하지 않았다면 오류다.
     pub fn check_access(&mut self) -> Result<Vec<&'static str>, String> {
+        self.admin_token.take_if(|t| t.trim().is_empty());
         let mut open = Vec::new();
         for (token, name) in [
             (&mut self.publish_token, "MS_PUBLISH_TOKEN"),
             (&mut self.subscribe_token, "MS_SUBSCRIBE_TOKEN"),
         ] {
-            if token.as_ref().is_some_and(|t| t.trim().is_empty()) {
-                *token = None;
-            }
+            token.take_if(|t| t.trim().is_empty());
             if token.is_none() {
                 open.push(name);
             }
@@ -118,9 +121,17 @@ mod tests {
 
     #[test]
     fn blank_tokens_count_as_unset() {
-        let blank = ["--publish-token", "", "--subscribe-token", "  "];
+        let blank = [
+            "--publish-token",
+            "",
+            "--subscribe-token",
+            "  ",
+            "--admin-token",
+            "",
+        ];
         let (config, result) = check(&blank);
         assert!(result.is_err());
         assert!(config.publish_token.is_none() && config.subscribe_token.is_none());
+        assert!(config.admin_token.is_none());
     }
 }

@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
@@ -188,5 +188,95 @@ async fn jwt_limits_rooms_streams_and_sessions() {
     ] {
         let r = send(&app, "DELETE", &location, &[auth], String::new()).await;
         assert_eq!(r.status(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_lists_and_removes_users() {
+    let (path, issue) = issuer("admin");
+    let key_file = path.to_str().unwrap();
+    let app = app(&["--jwt-public-key-file", key_file, "--admin-token", "root"]);
+    std::fs::remove_file(&path).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let token = |user: &str| {
+        let exp = now.as_secs() + 60;
+        issue(json!({"exp": exp, "sub": user, "room": "r", "publish": "*", "subscribe": "*"}))
+    };
+    let (alice, bob) = (token("alice"), token("auth0|bob/1"));
+    let (alice, bob) = (
+        ("authorization", alice.as_str()),
+        ("authorization", bob.as_str()),
+    );
+    let admin = ("authorization", "Bearer root");
+    let bob_url = "/admin/rooms/r/users/auth0%7Cbob%2F1";
+    let whip = async |path: &str, auth| {
+        let offer = Identity::new().offer("sendonly");
+        send(&app, "POST", path, &[auth, SDP], offer).await.status()
+    };
+    let sessions = async |query: &str| -> serde_json::Value {
+        let path = format!("/admin/sessions{query}");
+        let r = send(&app, "GET", &path, &[admin], String::new()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap()
+    };
+    // 세션 태스크가 끝나야 목록에서 빠진다.
+    let settle = async |expected: usize| {
+        for _ in 0..100 {
+            if sessions("").await.as_array().unwrap().len() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {expected} sessions, got {}", sessions("").await);
+    };
+
+    assert_eq!(whip("/whip/r/a", alice).await, StatusCode::CREATED);
+    assert_eq!(whip("/whip/r/b", bob).await, StatusCode::CREATED);
+    for (method, path) in [("GET", "/admin/sessions"), ("DELETE", bob_url)] {
+        let r = send(&app, method, path, &[bob], String::new()).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let list = sessions("?room=r").await;
+    let entry = |user: &str| {
+        let all = list.as_array().unwrap();
+        all.iter().find(|s| s["user"] == user).unwrap().clone()
+    };
+    assert_eq!(entry("alice")["stream"], "a");
+    assert_eq!(entry("auth0|bob/1")["role"], "publisher");
+    assert_eq!(sessions("?room=other").await, json!([]));
+
+    let r = send(&app, "DELETE", bob_url, &[admin], String::new()).await;
+    let body = to_bytes(r.into_body(), 4096).await.unwrap();
+    assert_eq!(&body[..], br#"{"closed":1}"#);
+    settle(1).await;
+    assert_eq!(whip("/whip/r/b", bob).await, StatusCode::FORBIDDEN);
+    let r = send(&app, "GET", "/api/rooms/r/streams", &[bob], String::new()).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let id = entry("alice")["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/sessions/{id}");
+    let r = send(&app, "DELETE", &path, &[admin], String::new()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    settle(0).await;
+    let r = send(&app, "DELETE", &path, &[admin], String::new()).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // 접속과 내보내기가 겹쳐도 세션이 남지 않는다.
+    for _ in 0..100 {
+        let unblock = format!("{bob_url}?block_secs=0");
+        send(&app, "DELETE", &unblock, &[admin], String::new()).await;
+        let mut joins = tokio::task::JoinSet::new();
+        for i in 0..4 {
+            let (app, auth) = (app.clone(), bob.1.to_owned());
+            joins.spawn(async move {
+                let headers = [("authorization", auth.as_str()), SDP];
+                let offer = Identity::new().offer("sendonly");
+                send(&app, "POST", &format!("/whip/r/{i}"), &headers, offer).await;
+            });
+        }
+        tokio::task::yield_now().await;
+        send(&app, "DELETE", bob_url, &[admin], String::new()).await;
+        joins.join_all().await;
+        settle(0).await;
     }
 }

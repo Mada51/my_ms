@@ -280,8 +280,8 @@ scenarios.jwt = async () => {
   const pem = join(dir, 'jwt.pem');
   writeFileSync(pem, publicKey.export({ type: 'spki', format: 'pem' }));
   try {
-    await withServer(['--jwt-public-key-file', pem, '--jwt-audience', 'my_ms'], {}, async ({ url, browser }) => {
-      const token = (name) => issue({ aud: 'my_ms', room: 'demo', publish: name, subscribe: '*' });
+    await withServer(['--jwt-public-key-file', pem, '--jwt-audience', 'my_ms', '--admin-token', 'root'], {}, async ({ url, browser }) => {
+      const token = (name) => issue({ aud: 'my_ms', sub: name, room: 'demo', publish: name, subscribe: '*' });
       const pages = [];
       for (const name of ['alice', 'bob']) {
         const page = await browser.newPage();
@@ -303,7 +303,14 @@ scenarios.jwt = async () => {
       assert.equal(await status('/whip/demo/bob', token('alice')), 403);
       assert.equal(await status('/whep/other/bob', token('alice')), 403);
       assert.equal(await status('/whip/demo/alice', issue({ aud: 'other', room: 'demo', publish: '*' })), 401);
-      console.log('  Node가 발급한 ES256 토큰으로 양방향 통화, 다른 스트림·방·대상 거절 확인');
+
+      // bob을 내보내면 양쪽 화면에서 사라지고, 유효한 토큰으로도 돌아오지 못한다.
+      const removed = await fetch(`${url}/admin/rooms/demo/users/bob`, { method: 'DELETE', headers: { Authorization: 'Bearer root' } });
+      assert.deepEqual(await removed.json(), { closed: 2 });
+      await pages[0].waitForFunction(() => document.querySelectorAll('video').length === 1, null, { timeout: 5_000 });
+      assert.equal(await metric(url, 'publishers'), 1);
+      assert.equal(await status('/whip/demo/bob', token('bob')), 403);
+      console.log('  Node가 발급한 ES256 토큰으로 양방향 통화, 다른 스트림·방·대상 거절, 강제 퇴장 확인');
     });
   } finally {
     rmSync(dir, { recursive: true });

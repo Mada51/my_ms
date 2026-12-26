@@ -323,14 +323,18 @@ impl Client {
 
 pub fn publish(sfu: &Arc<Sfu>, stream: &str) -> (String, Client) {
     let id = Identity::new();
-    let answer = sfu.publish(key(stream), &id.offer("sendonly")).unwrap();
+    let answer = sfu
+        .publish(key(stream), &id.offer("sendonly"), None)
+        .unwrap();
     let client = Client::connect(&id, &answer.sdp).unwrap();
     (answer.session_id, client)
 }
 
 pub fn subscribe(sfu: &Arc<Sfu>, stream: &str) -> (String, Client) {
     let id = Identity::new();
-    let answer = sfu.subscribe(key(stream), &id.offer("recvonly")).unwrap();
+    let answer = sfu
+        .subscribe(key(stream), &id.offer("recvonly"), None)
+        .unwrap();
     let client = Client::connect(&id, &answer.sdp).unwrap();
     (answer.session_id, client)
 }

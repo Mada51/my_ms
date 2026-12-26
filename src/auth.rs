@@ -3,6 +3,7 @@
 //! JWT는 외부 서비스가 발급하고 여기서는 공개키로 검증만 한다. 알고리즘은 토큰 헤더가 아니라
 //! 키의 종류로 정하므로, `none`이나 HMAC으로 바꿔치기한 토큰은 통과할 수 없다 (RFC 8725).
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
@@ -15,6 +16,7 @@ use openssl::pkey::{Id, PKey, Public};
 use openssl::sha::sha256;
 use openssl::sign::Verifier;
 use openssl::{base64, memcmp};
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -36,6 +38,10 @@ pub enum Denied {
     Audience,
     #[error("token does not allow this room, stream, or action")]
     Forbidden,
+    #[error("user was removed from this room")]
+    Removed,
+    #[error("admin API is disabled; set MS_ADMIN_TOKEN to enable it")]
+    AdminDisabled,
 }
 
 /// 요청이 하려는 일. `stream`이 없으면 방 안의 스트림 하나 이상에 권한이 있으면 된다.
@@ -46,7 +52,22 @@ pub struct Action<'a> {
     pub stream: Option<&'a str>,
 }
 
-/// 통과한 요청이 볼 수 있는 스트림.
+/// 통과한 요청의 권한.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub scope: Scope,
+    /// JWT의 `sub`.
+    pub user: Option<String>,
+}
+
+impl Grant {
+    const UNLIMITED: Grant = Grant {
+        scope: Scope::All,
+        user: None,
+    };
+}
+
+/// 볼 수 있는 스트림.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     All,
@@ -65,9 +86,12 @@ impl Scope {
 pub struct Auth {
     publish_token: Option<String>,
     subscribe_token: Option<String>,
+    admin_token: Option<String>,
     allow_anonymous: bool,
     keys: Vec<Key>,
     audience: Option<String>,
+    /// (방, 사용자) → 막는 시간이 끝나는 Unix 시각.
+    removed: RwLock<HashMap<(String, String), f64>>,
 }
 
 impl Auth {
@@ -82,14 +106,51 @@ impl Auth {
         Ok(Auth {
             publish_token: config.publish_token.clone(),
             subscribe_token: config.subscribe_token.clone(),
+            admin_token: config.admin_token.clone(),
             allow_anonymous: config.allow_anonymous,
             keys,
             audience: config.jwt_audience.clone(),
+            removed: RwLock::default(),
         })
     }
 
-    pub fn authorize(&self, headers: &HeaderMap, action: Action) -> Result<Scope, Denied> {
+    pub fn authorize(&self, headers: &HeaderMap, action: Action) -> Result<Grant, Denied> {
         self.check(headers, action, unix_now())
+    }
+
+    /// 관리용 API는 토큰을 설정해야만 켜지고, 익명 허용의 영향을 받지 않는다.
+    pub fn authorize_admin(&self, headers: &HeaderMap) -> Result<(), Denied> {
+        let expected = self.admin_token.as_ref().ok_or(Denied::AdminDisabled)?;
+        match bearer(headers) {
+            Some(given) if same(given, expected) => Ok(()),
+            _ => Err(Denied::Invalid),
+        }
+    }
+
+    /// 사용자가 이 방에 새로 들어오지 못하게 한다. 마지막 호출이 유효하며 0초면 해제한다.
+    pub fn remove_user(&self, room: &str, user: &str, seconds: u32) {
+        let now = unix_now();
+        let mut removed = self.removed.write();
+        removed.retain(|_, until| *until > now);
+        let key = (room.to_owned(), user.to_owned());
+        if seconds == 0 {
+            removed.remove(&key);
+        } else {
+            removed.insert(key, now + f64::from(seconds));
+        }
+    }
+
+    pub fn is_removed(&self, room: &str, user: &str) -> bool {
+        self.removed_at(room, user, unix_now())
+    }
+
+    fn removed_at(&self, room: &str, user: &str, now: f64) -> bool {
+        let removed = self.removed.read();
+        // 대부분의 요청에서는 비어 있으므로 키를 만들지 않는다.
+        !removed.is_empty()
+            && removed
+                .get(&(room.to_owned(), user.to_owned()))
+                .is_some_and(|until| now < *until)
     }
 
     /// 이미 맺은 세션을 끝내거나 갱신하는 요청. 세션 URL 자체가 추측할 수 없는 비밀이고, 방송이
@@ -98,23 +159,31 @@ impl Auth {
         self.check(headers, action, f64::NEG_INFINITY).map(|_| ())
     }
 
-    fn check(&self, headers: &HeaderMap, action: Action, now: f64) -> Result<Scope, Denied> {
+    fn check(&self, headers: &HeaderMap, action: Action, now: f64) -> Result<Grant, Denied> {
         let fixed = match action.role {
             Role::Publisher => &self.publish_token,
             Role::Subscriber => &self.subscribe_token,
         };
         // JWT를 쓰는 서버는 따로 허용하지 않는 한 고정 토큰이 없다고 열리지 않는다.
         if fixed.is_none() && (self.keys.is_empty() || self.allow_anonymous) {
-            return Ok(Scope::All);
+            return Ok(Grant::UNLIMITED);
         }
         let given = bearer(headers).ok_or(Denied::Invalid)?;
-        if let Some(fixed) = fixed
-            && given.len() == fixed.len()
-            && memcmp::eq(given.as_bytes(), fixed.as_bytes())
-        {
-            return Ok(Scope::All);
+        if fixed.as_ref().is_some_and(|fixed| same(given, fixed)) {
+            return Ok(Grant::UNLIMITED);
         }
-        self.verify(given, now)?.scope(action)
+        let mut claims = self.verify(given, now)?;
+        let user = claims.sub.take();
+        let scope = claims.scope(action)?;
+        // 내보낸 사용자도 자기 세션을 끝낼 수는 있어야 한다.
+        if now.is_finite()
+            && user
+                .as_deref()
+                .is_some_and(|user| self.removed_at(action.room, user, now))
+        {
+            return Err(Denied::Removed);
+        }
+        Ok(Grant { scope, user })
     }
 
     fn verify(&self, token: &str, now: f64) -> Result<Claims, Denied> {
@@ -154,6 +223,10 @@ impl Auth {
         }
         Ok(claims)
     }
+}
+
+fn same(given: &str, expected: &str) -> bool {
+    given.len() == expected.len() && memcmp::eq(given.as_bytes(), expected.as_bytes())
 }
 
 fn unix_now() -> f64 {
@@ -203,6 +276,7 @@ struct Claims {
     exp: f64,
     nbf: Option<f64>,
     aud: Option<Names>,
+    sub: Option<String>,
     room: String,
     #[serde(default)]
     publish: Names,
@@ -393,9 +467,11 @@ mod tests {
         Auth {
             publish_token: None,
             subscribe_token: None,
+            admin_token: None,
             allow_anonymous: false,
             keys: parse_keys(pem).unwrap(),
             audience: None,
+            removed: RwLock::default(),
         }
     }
 
@@ -423,6 +499,7 @@ mod tests {
         let value = format!("Bearer {token}").parse().unwrap();
         headers.insert(header::AUTHORIZATION, value);
         auth.check(&headers, Action { role, room, stream }, now)
+            .map(|grant| grant.scope)
     }
 
     fn publish(auth: &Auth, token: &str) -> Result<Scope, Denied> {
@@ -559,11 +636,45 @@ mod tests {
                 stream: None,
             };
             auth.check(&HeaderMap::new(), action, NOW)
+                .map(|grant| grant.scope)
         };
         assert_eq!(watch(&auth), Err(Denied::Invalid));
         auth.allow_anonymous = true;
         assert_eq!(watch(&auth), Ok(Scope::All));
         assert_eq!(publish(&auth, "nope"), Err(Denied::Invalid));
+    }
+
+    #[test]
+    fn admin_needs_its_own_token() {
+        let mut auth = auth(&public_pem(&p256()));
+        auth.publish_token = Some("obs".into());
+        auth.allow_anonymous = true;
+        let with = |token: &str| {
+            let mut headers = HeaderMap::new();
+            let value = format!("Bearer {token}").parse().unwrap();
+            headers.insert(header::AUTHORIZATION, value);
+            headers
+        };
+        let disabled = Err(Denied::AdminDisabled);
+        assert_eq!(auth.authorize_admin(&with("obs")), disabled);
+        auth.admin_token = Some("root".into());
+        assert_eq!(auth.authorize_admin(&with("root")), Ok(()));
+        assert_eq!(auth.authorize_admin(&with("obs")), Err(Denied::Invalid));
+        let missing = auth.authorize_admin(&HeaderMap::new());
+        assert_eq!(missing, Err(Denied::Invalid));
+    }
+
+    #[test]
+    fn removal_is_per_room_and_expires() {
+        let auth = auth(&public_pem(&p256()));
+        auth.remove_user("r", "u", 60);
+        let now = unix_now();
+        assert!(auth.is_removed("r", "u"));
+        assert!(!auth.is_removed("r", "v") && !auth.is_removed("x", "u"));
+        assert!(auth.removed_at("r", "u", now + 59.0));
+        assert!(!auth.removed_at("r", "u", now + 61.0));
+        auth.remove_user("r", "u", 0);
+        assert!(!auth.is_removed("r", "u"));
     }
 
     #[test]

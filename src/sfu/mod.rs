@@ -61,7 +61,8 @@ pub enum SfuError {
     Tls(#[from] ErrorStack),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     Publisher,
     Subscriber,
@@ -77,8 +78,21 @@ pub struct Answer {
 pub struct SessionInfo {
     pub role: Role,
     pub key: StreamKey,
+    /// JWT의 `sub`. 고정 토큰이나 익명 접속이면 없다.
+    pub user: Option<String>,
     pub etag: String,
+    started: Instant,
     token: CancellationToken,
+}
+
+#[derive(Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub role: Role,
+    pub room: String,
+    pub stream: String,
+    pub user: Option<String>,
+    pub age_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -137,7 +151,12 @@ impl Sfu {
         &self.config
     }
 
-    pub fn publish(self: &Arc<Self>, key: StreamKey, offer: &str) -> Result<Answer, SfuError> {
+    pub fn publish(
+        self: &Arc<Self>,
+        key: StreamKey,
+        offer: &str,
+        user: Option<String>,
+    ) -> Result<Answer, SfuError> {
         validate(&key)?;
         let offer = Offer::parse(offer)?;
         let media = offer.accept_publisher();
@@ -164,7 +183,7 @@ impl Sfu {
             sfu: self.clone(),
             source: source.clone(),
         };
-        let info = session.info(Role::Publisher, &key, &token);
+        let info = session.info(Role::Publisher, &key, user, &token);
         let answer = self.answer(&offer, &media, None, &session, info);
         let guard = (guard, self.track_session(&answer, Role::Publisher));
 
@@ -206,7 +225,12 @@ impl Sfu {
         Ok(answer)
     }
 
-    pub fn subscribe(self: &Arc<Self>, key: StreamKey, offer: &str) -> Result<Answer, SfuError> {
+    pub fn subscribe(
+        self: &Arc<Self>,
+        key: StreamKey,
+        offer: &str,
+        user: Option<String>,
+    ) -> Result<Answer, SfuError> {
         validate(&key)?;
         let source = self
             .sources
@@ -229,7 +253,7 @@ impl Sfu {
             .collect();
         let token = source.token.child_token();
         let mut session = self.prepare(&offer, SUBSCRIBER_INBOX)?;
-        let info = session.info(Role::Subscriber, &key, &token);
+        let info = session.info(Role::Subscriber, &key, user, &token);
         let answer = self.answer(&offer, &media, Some(&ids), &session, info);
         let guard = self.track_session(&answer, Role::Subscriber);
 
@@ -304,6 +328,35 @@ impl Sfu {
 
     pub fn close_session(&self, id: &str) -> bool {
         self.session(id).map(|s| s.token.cancel()).is_some()
+    }
+
+    /// 세션 목록. 방을 지정하면 그 방만 돌려준다.
+    pub fn sessions(&self, room: Option<&str>) -> Vec<SessionSummary> {
+        let mut out: Vec<_> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(_, s)| room.is_none_or(|room| s.key.room == room))
+            .map(|(id, s)| SessionSummary {
+                id: id.clone(),
+                role: s.role,
+                room: s.key.room.clone(),
+                stream: s.key.stream.clone(),
+                user: s.user.clone(),
+                age_secs: s.started.elapsed().as_secs(),
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.room, b.age_secs, &a.id).cmp(&(&b.room, a.age_secs, &b.id)));
+        out
+    }
+
+    /// 방 안에서 이 사용자의 세션을 모두 끊고 개수를 돌려준다.
+    pub fn close_user(&self, room: &str, user: &str) -> usize {
+        let sessions = self.sessions.read();
+        let matching = sessions
+            .values()
+            .filter(|s| s.key.room == room && s.user.as_deref() == Some(user));
+        matching.map(|s| s.token.cancel()).count()
     }
 
     pub fn streams(&self, room: &str) -> Vec<StreamInfo> {
@@ -421,10 +474,18 @@ struct Pending {
 }
 
 impl Pending {
-    fn info(&self, role: Role, key: &StreamKey, token: &CancellationToken) -> SessionInfo {
+    fn info(
+        &self,
+        role: Role,
+        key: &StreamKey,
+        user: Option<String>,
+        token: &CancellationToken,
+    ) -> SessionInfo {
         SessionInfo {
             role,
             key: key.clone(),
+            user,
+            started: Instant::now(),
             etag: format!("\"{}\"", self.ice_ufrag),
             token: token.clone(),
         }
