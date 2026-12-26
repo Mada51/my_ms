@@ -1,0 +1,50 @@
+# 사용법은 README의 "Docker로 배포하기" 참고.
+#
+# 둘 다 호스트 네트워크를 쓴다. 미디어는 Docker NAT를 거치지 않고, 시그널링 포트는
+# 127.0.0.1에만 열려 Caddy를 통해서만 들어올 수 있다. Linux에서만 의도대로 동작한다.
+name: my_ms
+
+services:
+  server:
+    build: ..
+    image: my_ms
+    network_mode: host
+    env_file: .env
+    environment:
+      NO_COLOR: 1
+      MS_HTTP_BIND: 127.0.0.1:8080
+      MS_PUBLIC_IP: ${MS_PUBLIC_IP:?deploy/.env에 서버의 공인 IP를 적으세요}
+    volumes:
+      - ./keys:/keys:ro
+    healthcheck:
+      # 이미지에 curl이 없으므로 bash의 /dev/tcp를 쓴다.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      start_interval: 1s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: &logging
+      options: { max-size: 10m, max-file: "3" }
+
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    environment:
+      DOMAIN: ${DOMAIN:?deploy/.env에 도메인을 적으세요}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # 인증서를 잃으면 다시 발급받아야 하고, 발급 횟수에는 제한이 있다.
+      - caddy_data:/data
+    depends_on:
+      server: { condition: service_healthy }
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  caddy_data:
