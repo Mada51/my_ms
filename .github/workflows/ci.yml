@@ -55,6 +55,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --locked
 
+  container:
+    name: Container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Start the deployment
+        run: |
+          printf '%s\n' DOMAIN=localhost MS_PUBLIC_IP=127.0.0.1 \
+            MS_PUBLISH_TOKEN=pub MS_SUBSCRIBE_TOKEN=sub MS_ADMIN_TOKEN=root > deploy/.env
+          docker compose -f deploy/compose.yaml up -d --build --wait --wait-timeout 60
+      - name: Check what is exposed
+        run: |
+          expect() {
+            got=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer root' "$2")
+            echo "$2 $got"
+            [ "$got" = "$1" ]
+          }
+          expect 200 https://localhost/healthz
+          expect 401 https://localhost/api/rooms/r/streams
+          expect 404 https://localhost/metrics
+          expect 404 https://localhost/admin/sessions
+          expect 200 http://127.0.0.1:8080/admin/sessions
+      - if: failure()
+        run: docker compose -f deploy/compose.yaml logs
+      - run: docker compose -f deploy/compose.yaml down
+      - name: Install Playwright and Chromium
+        working-directory: e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      # 배포 이미지의 OpenSSL은 다른 작업과 버전이 달라 미디어까지 따로 확인한다.
+      - run: MS_BIN=e2e/docker.sh node e2e/run.mjs vp8 lifecycle
+
   e2e:
     name: Browser end-to-end
     runs-on: ubuntu-24.04

@@ -117,6 +117,33 @@ openssl pkey -in jwt-private.pem -pubout -out jwt-public.pem
 sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
 ```
 
+### Docker로 배포하기
+
+도메인과 공인 IP가 있는 Linux 서버에 미디어 서버와 [Caddy](https://caddyserver.com)를 함께 띄웁니다. HTTPS 인증서는 Caddy가 자동으로 발급받고 갱신합니다.
+
+1. 도메인의 DNS를 서버로 연결하고, 방화벽에서 TCP 80·443과 UDP 443·5000을 엽니다.
+2. 설정 파일을 만들어 도메인, 공인 IP, 토큰을 채웁니다.
+
+   ```bash
+   cp deploy/.env.example deploy/.env
+   ```
+
+3. 실행합니다. 처음에는 이미지를 빌드하느라 몇 분 걸립니다.
+
+   ```bash
+   docker compose -f deploy/compose.yaml up -d --build --wait
+   ```
+
+업데이트할 때는 새 코드를 받은 뒤 3번을 다시 실행합니다. 이때 연결된 세션은 끊깁니다. 시작하지 않으면 로그를 확인하세요.
+
+```bash
+docker compose -f deploy/compose.yaml logs server
+```
+
+- `/admin`과 `/metrics`는 외부에서 404로 막혀 있고, 서버 안에서 `http://127.0.0.1:8080`으로만 쓸 수 있습니다. 백엔드나 Prometheus가 다른 서버에 있다면 VPN이나 SSH 터널로 연결하세요.
+- 두 컨테이너 모두 호스트 네트워크를 쓰므로 80, 443, 8080, 5000 포트가 비어 있어야 합니다. macOS와 Windows의 Docker Desktop에서는 의도대로 동작하지 않습니다.
+- 위의 커널 버퍼 설정은 컨테이너가 아니라 호스트에 적용합니다.
+
 ## 구조
 
 ```
@@ -158,7 +185,7 @@ npm install --prefix e2e && npx --prefix e2e playwright install chromium
 cargo build --release && node e2e/run.mjs
 ```
 
-`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목, 주소 변경, JWT 인증을 시험합니다. PR과 `main` 푸시마다 GitHub Actions가 둘 다 실행합니다.
+`cargo test`는 실제 UDP 소켓으로 ICE → DTLS → SRTP 전 구간을 검증합니다. `e2e`는 Playwright의 Chromium으로 코덱 네 가지, 5% 손실, 700kbps 병목, 주소 변경, JWT 인증을 시험합니다. PR과 `main` 푸시마다 GitHub Actions가 둘 다 실행하고, 배포용 이미지도 빌드해 확인합니다.
 
 부하 측정 도구의 인자는 구독자 수, kbps, 초입니다.
 

@@ -1,0 +1,12 @@
+{
+	# 호스트 네트워크라 설정 변경용 포트(2019)가 다른 프로그램에도 열린다. 바꾼 설정은 재시작으로 적용한다.
+	admin off
+}
+
+{$DOMAIN} {
+	# 관리용 API와 지표는 서버 안에서 127.0.0.1:8080으로만 쓴다.
+	@private path /admin /admin/* /metrics
+	respond @private 404
+
+	reverse_proxy 127.0.0.1:8080
+}
