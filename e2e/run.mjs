@@ -11,7 +11,8 @@ import assert from 'node:assert/strict';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const BIN = process.env.MS_BIN ?? new URL('../target/release/my_ms', import.meta.url).pathname;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let nextPort = 21000 + (process.pid % 2000) * 4;
+// 여러 개를 동시에 돌려도 겹치지 않도록 프로세스마다 포트 24개(시나리오 8개분)를 쓴다.
+let nextPort = 20000 + (process.pid % 500) * 24;
 
 /** 클라이언트마다 별도 소켓으로 서버와 잇는 UDP 중계기. `net`을 바꾸면 즉시 적용된다. */
 function relay(port, target, net) {
@@ -143,7 +144,7 @@ async function until(page, what, test, seconds) {
 const scenarios = {};
 
 for (const codec of ['VP8', 'H264', 'VP9', 'AV1']) {
-  scenarios[codec.toLowerCase()] = () => withServer([], {}, async ({ url, browser }) => {
+  scenarios[codec.toLowerCase()] = () => withServer(['--allow-anonymous'], {}, async ({ url, browser }) => {
     const pub = await client(browser, url);
     await pub.evaluate(([c]) => window.publish('/whip/r/s', c), [codec]);
     await until(pub, 'publisher connected', (s) => s.state === 'connected', 10);
@@ -162,7 +163,7 @@ for (const codec of ['VP8', 'H264', 'VP9', 'AV1']) {
 scenarios.simulcast = () => {
   // 퍼블리셔와 구독자가 같은 중계기를 쓰지만, 하향 제한은 흐름별이라 사실상 구독자만 받는다.
   const net = {};
-  return withServer([], net, async ({ url, browser }) => {
+  return withServer(['--allow-anonymous'], net, async ({ url, browser }) => {
     const pub = await client(browser, url);
     await pub.evaluate((e) => window.publish('/whip/r/s', 'VP8', e), SIMULCAST);
     await sleep(4000);
@@ -189,7 +190,7 @@ scenarios.simulcast = () => {
 
 scenarios.loss = () => {
   const net = { upLoss: 0.05, downLoss: 0.05 };
-  return withServer([], net, async ({ url, browser }) => {
+  return withServer(['--allow-anonymous'], net, async ({ url, browser }) => {
     const pub = await client(browser, url);
     await pub.evaluate(() => window.publish('/whip/r/s', 'VP8'));
     await until(pub, 'publisher connected', (s) => s.state === 'connected', 10);
@@ -208,9 +209,10 @@ scenarios.loss = () => {
   });
 };
 
-scenarios.lifecycle = () => withServer(['--publish-token', 'secret'], {}, async ({ url, browser, server }) => {
+scenarios.lifecycle = () => withServer(['--publish-token', 'secret', '--subscribe-token', 'secret'], {}, async ({ url, browser, server }) => {
   const denied = await fetch(`${url}/whip/r/s`, { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: 'v=0' });
   assert.equal(denied.status, 401);
+  assert.equal((await fetch(`${url}/api/rooms/demo/streams`)).status, 401);
 
   // 데모 페이지 자체로 송출하고 시청한다.
   const [a, b] = [await browser.newPage(), await browser.newPage()];

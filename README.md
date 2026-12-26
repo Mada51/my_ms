@@ -19,8 +19,10 @@ sudo apt-get install -y build-essential pkg-config libssl-dev libclang-dev
 ```
 
 ```bash
-cargo run --release
+cargo run --release -- --allow-anonymous
 ```
+
+`--allow-anonymous`는 토큰 없이 써 보기 위한 옵션입니다. 이 옵션이 없으면 송출 토큰과 시청 토큰을 모두 설정해야 서버가 시작합니다.
 
 `http://localhost:8080` 을 탭 두 개로 열고, 서로 다른 이름으로 같은 방에 입장한 뒤 카메라를 송출하면 됩니다.
 
@@ -47,7 +49,8 @@ cargo run --release
 | `MS_UDP_BIND` | `0.0.0.0:5000` | 미디어 주소 |
 | `MS_PUBLIC_IP` | 자동 감지 | ICE 후보로 알릴 IP. **클라우드와 NAT 뒤에서는 필수** |
 | `MS_PUBLIC_PORT` | UDP 포트 | 외부에서 보이는 포트가 다를 때 |
-| `MS_PUBLISH_TOKEN` / `MS_SUBSCRIBE_TOKEN` | 없음 | 송출 / 시청 Bearer 토큰 |
+| `MS_PUBLISH_TOKEN` / `MS_SUBSCRIBE_TOKEN` | 없음 | 송출 / 시청 Bearer 토큰. 빈 값은 설정하지 않은 것으로 봅니다 |
+| `MS_ALLOW_ANONYMOUS` | `false` | 토큰이 없는 송출이나 시청을 누구에게나 허용 |
 | `MS_MAX_SESSIONS` | `2000` | 동시 세션 상한 |
 | `MS_MAX_VIDEO_KBPS` | 없음 | 퍼블리셔 비트레이트 상한 |
 | `MS_UDP_SOCKETS` | CPU 수(최대 8) | `SO_REUSEPORT` 수신 소켓 수 (Linux) |
@@ -55,7 +58,7 @@ cargo run --release
 
 ## 배포할 때
 
-- **토큰을 설정하세요.** 기본값은 누구나 송출하고 시청할 수 있습니다. `/metrics`에는 인증이 없으니 외부에 노출하지 마세요.
+- **송출 토큰과 시청 토큰을 설정하세요.** 시청만 공개하려면 송출 토큰을 설정하고 `MS_ALLOW_ANONYMOUS=true`를 함께 지정합니다. `/metrics`에는 인증이 없으니 외부에 노출하지 마세요.
 - **HTTPS가 필요합니다.** 브라우저는 localhost가 아니면 HTTPS에서만 카메라를 허용합니다. TLS는 nginx나 Caddy 같은 리버스 프록시에서 처리하세요. 미디어(UDP)는 프록시를 거치지 않습니다.
 - **방화벽**에서 UDP 5000을 엽니다.
 - **커널 버퍼**를 키우면 키프레임 버스트 때 손실이 줄어듭니다.
