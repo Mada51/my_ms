@@ -61,9 +61,16 @@ async function withServer(args, net, body) {
   for (const s of [server.stdout, server.stderr]) s.on('data', (d) => log.push(d));
   const stopRelay = relay(proxy, udp, net);
   const url = `http://localhost:${http}`;
-  for (let i = 0; ; i++) {
-    if (await fetch(`${url}/healthz`).then((r) => r.ok, () => false)) break;
-    assert(i < 50, 'server did not start');
+  // 서버는 바로 뜨지만, 컨테이너로 실행하면 디스크가 바쁠 때 시작에만 몇 초가 걸릴 수 있다.
+  const started = performance.now();
+  while (!await fetch(`${url}/healthz`).then((r) => r.ok, () => false)) {
+    const exited = server.exitCode ?? server.signalCode;
+    if (exited !== null || performance.now() - started > 30_000) {
+      server.kill('SIGTERM');
+      stopRelay();
+      const why = exited !== null ? `exited with ${exited}` : 'no answer in 30s';
+      assert.fail(`server did not start: ${why}\n${Buffer.concat(log)}`);
+    }
     await sleep(100);
   }
   const browser = await chromium.launch({
