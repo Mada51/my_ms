@@ -76,7 +76,7 @@ async fn publisher_close_ends_subscribers_and_frees_the_name() {
     let sfu = server(&[]);
     let (id, _publisher) = publish(&sfu, "a");
     let (_, mut subscriber) = subscribe(&sfu, "a");
-    let taken = sfu.publish(key("a"), &Identity::new().offer("sendonly"));
+    let taken = sfu.publish(key("a"), &Identity::new().offer("sendonly"), None);
     assert!(matches!(taken, Err(SfuError::AlreadyPublished)));
 
     assert!(sfu.close_session(&id));
@@ -93,7 +93,7 @@ async fn publisher_close_ends_subscribers_and_frees_the_name() {
 async fn rejects_a_certificate_that_is_not_in_the_offer() {
     let sfu = server(&[]);
     let offer = Identity::new().offer("sendonly");
-    let answer = sfu.publish(key("a"), &offer).unwrap();
+    let answer = sfu.publish(key("a"), &offer, None).unwrap();
     // 핸드셰이크 자체는 끝날 수 있지만 서버는 지문을 비교한 뒤 세션을 버려야 한다.
     let _ = Client::connect(&Identity::new(), &answer.sdp);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -105,21 +105,24 @@ async fn rejects_a_certificate_that_is_not_in_the_offer() {
 async fn abandoned_sessions_expire_and_limit_applies() {
     let sfu = server(&["--ice-timeout", "5", "--max-sessions", "1"]);
     let offer = Identity::new().offer("sendonly");
-    sfu.publish(key("a"), &offer).unwrap();
-    assert!(matches!(sfu.publish(key("b"), &offer), Err(SfuError::Busy)));
+    sfu.publish(key("a"), &offer, None).unwrap();
+    assert!(matches!(
+        sfu.publish(key("b"), &offer, None),
+        Err(SfuError::Busy)
+    ));
     tokio::time::sleep(Duration::from_millis(5300)).await;
-    sfu.publish(key("b"), &offer).unwrap();
+    sfu.publish(key("b"), &offer, None).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_missing_streams_and_bad_names() {
     let sfu = server(&[]);
     let id = Identity::new();
-    let missing = sfu.subscribe(key("none"), &id.offer("recvonly"));
+    let missing = sfu.subscribe(key("none"), &id.offer("recvonly"), None);
     assert!(matches!(missing, Err(SfuError::NotLive)));
-    let bad = sfu.publish(key("../x"), &id.offer("sendonly"));
+    let bad = sfu.publish(key("../x"), &id.offer("sendonly"), None);
     assert!(matches!(bad, Err(SfuError::BadName)));
-    let direction = sfu.publish(key("a"), &id.offer("recvonly"));
+    let direction = sfu.publish(key("a"), &id.offer("recvonly"), None);
     assert!(matches!(direction, Err(SfuError::NoCompatibleMedia)));
 }
 
@@ -193,7 +196,7 @@ async fn another_session_cannot_claim_an_address_in_use() {
     let (mut publisher, mut subscriber) = playing(&sfu);
     let (_, connected) = subscribe(&sfu, "a");
     let pending = sfu
-        .subscribe(key("a"), &Identity::new().offer("recvonly"))
+        .subscribe(key("a"), &Identity::new().offer("recvonly"), None)
         .unwrap();
 
     // 송출자의 주소에서 다른 두 세션의 요청이 온 것처럼 보낸다. 확인 요청에는 답하지 않는다.
@@ -215,7 +218,7 @@ async fn a_reused_address_moves_to_the_session_that_answers() {
 
     // 이전 세션이 만료되기 전에 같은 주소로 새 세션을 맺는다.
     let id = Identity::new();
-    let answer = sfu.publish(key("b"), &id.offer("sendonly")).unwrap();
+    let answer = sfu.publish(key("b"), &id.offer("sendonly"), None).unwrap();
     let mut publisher = Client::connect_from(socket, true, &id, &answer.sdp).unwrap();
     assert!(sfu.session(&old).is_some());
     publisher.send_video(1, 0, false, b"early");

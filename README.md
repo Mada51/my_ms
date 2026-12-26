@@ -34,6 +34,7 @@ cargo run --release -- --allow-anonymous
 | POST | `/whep/{room}/{stream}` | 시청 시작 (`application/sdp`) |
 | PATCH / DELETE | `/session/{id}` | Trickle ICE / 종료. 주소는 응답의 `Location` 헤더 |
 | GET | `/api/rooms/{room}/streams` | 송출 중인 스트림, 코덱, 레이어별 비트레이트 |
+| GET, DELETE | `/admin/...` | 세션 조회와 강제 퇴장. [관리용 API](#관리용-api) 참고 |
 | GET | `/metrics`, `/healthz` | Prometheus 지표, 상태 확인 |
 
 같은 이름으로 이미 송출 중이면 409, 송출 중이 아닌 스트림을 시청하면 404, 맞는 코덱이 없으면 406을 돌려줍니다. 토큰이 없거나 유효하지 않으면 401, 유효하지만 권한이 없으면 403입니다.
@@ -52,6 +53,7 @@ cargo run --release -- --allow-anonymous
 | `MS_PUBLISH_TOKEN` / `MS_SUBSCRIBE_TOKEN` | 없음 | 송출 / 시청 Bearer 토큰. 빈 값은 설정하지 않은 것으로 봅니다 |
 | `MS_JWT_PUBLIC_KEY_FILE` | 없음 | JWT를 검증할 공개키 PEM 파일. [인증](#인증) 참고 |
 | `MS_JWT_AUDIENCE` | 없음 | JWT의 `aud`에 있어야 하는 값 |
+| `MS_ADMIN_TOKEN` | 없음 | 관리용 API 토큰. 없으면 관리용 API가 꺼집니다 |
 | `MS_ALLOW_ANONYMOUS` | `false` | 토큰이 없는 송출이나 시청을 누구에게나 허용 |
 | `MS_MAX_SESSIONS` | `2000` | 동시 세션 상한 |
 | `MS_MAX_VIDEO_KBPS` | 없음 | 퍼블리셔 비트레이트 상한 |
@@ -84,12 +86,25 @@ openssl pkey -in jwt-private.pem -pubout -out jwt-public.pem
 | `exp` | O | 만료 시각(Unix 초). 시계 차이는 30초까지 허용합니다 |
 | `room` | O | 방 이름 하나 |
 | `publish`, `subscribe` | | 허용할 스트림 이름. 문자열이나 배열이고 `"*"`는 방 전체. 없으면 권한도 없습니다 |
+| `sub` | | 사용자 ID. 관리용 API로 내보내려면 필요합니다 |
 | `nbf` | | 이 시각 전에는 거절 |
 | `aud` | | `MS_JWT_AUDIENCE`와 일치해야 합니다. 설정하지 않은 서버는 `aud`가 있는 토큰을 거절합니다 |
 
 - 서명은 ES256, EdDSA(Ed25519), RS256을 지원하고, 키 종류에 맞는 알고리즘만 받습니다.
 - 키를 교체할 때는 새 공개키를 파일에 덧붙이고 재시작한 뒤, 이전 토큰이 모두 만료되면 옛 키를 지웁니다.
-- **만료는 새로 연결할 때만 확인합니다.** 이미 연결된 세션은 끊지 않으므로, 토큰은 몇 분 정도로 짧게 발급하세요.
+- **만료는 새로 연결할 때만 확인합니다.** 이미 연결된 세션은 끊지 않으므로, 토큰은 몇 분 정도로 짧게 발급하세요. 바로 끊으려면 관리용 API를 씁니다.
+
+### 관리용 API
+
+서비스 백엔드가 `MS_ADMIN_TOKEN`을 Bearer 토큰으로 보내 호출합니다. 브라우저에는 이 토큰을 주지 말고, 가능하면 `/admin`을 내부망에서만 열어 두세요.
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/admin/sessions?room={room}` | 세션 목록. `room`을 빼면 전체 |
+| DELETE | `/admin/sessions/{id}` | 세션 하나를 끊습니다. 다시 접속하는 것은 막지 않습니다 |
+| DELETE | `/admin/rooms/{room}/users/{user}?block_secs=3600` | JWT의 `sub`가 `user`인 세션을 방에서 모두 끊고, `block_secs`초(기본 3600) 동안 다시 들어오지 못하게 합니다 |
+
+`user`에 `/` 같은 문자가 있으면 URL 인코딩해야 합니다. `block_secs`는 발급한 토큰의 수명보다 길게 잡고, 잘못 막았으면 `block_secs=0`으로 다시 호출해 풉니다. 차단 목록은 메모리에만 있어 서버를 재시작하면 사라집니다.
 
 ## 배포할 때
 
@@ -165,4 +180,4 @@ Xeon 2.1GHz 4코어 루프백에서 잰 값입니다. 합성 1.5Mbps 스트림 �
 - **대역폭 여유 탐색**은 패딩 대신 상위 레이어를 잠깐 보내 보는 방식입니다. 병목이 이어지는 시청자는 시험할 때(4초에서 시작해 60초까지 벌어지는 간격) 짧게 끊길 수 있습니다.
 - 데이터 채널, ICE 재시작, 녹화, 트랜스코딩, VP9 시뮬캐스트/SVC는 지원하지 않습니다.
 - `srtp` 크레이트는 다소 오래된 libsrtp(2.3.0-pre)를 함께 빌드합니다. 운영 전에 시스템 libsrtp로 바꿀지 검토하세요.
-- JWT 공개키는 파일로만 받습니다(JWKS URL 미지원). 발급한 토큰을 만료 전에 무효로 만들거나 연결된 세션을 토큰 단위로 끊는 기능은 없습니다.
+- JWT 공개키는 파일로만 받습니다(JWKS URL 미지원). 토큰 하나만 골라 무효로 만들 수는 없고, 관리용 API로 사용자를 방에서 막아야 합니다.

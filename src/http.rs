@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
+use tracing::info;
 
 use crate::auth::{Action, Auth, Denied};
 use crate::sfu::{Answer, Role, SessionInfo, Sfu, SfuError, StreamKey};
@@ -23,6 +26,18 @@ struct AppState {
 }
 
 type App = State<AppState>;
+
+impl AppState {
+    /// 인증과 세션 등록 사이에 내보내졌으면 등록된 세션을 도로 닫는다. 내보내기는 먼저 막고
+    /// 나서 세션을 끊으므로, 어느 순서로 겹쳐도 둘 중 하나가 세션을 잡는다.
+    fn admit(&self, answer: Answer, room: &str, user: Option<&str>) -> Result<Response, ApiError> {
+        if user.is_some_and(|user| self.auth.is_removed(room, user)) {
+            self.sfu.close_session(&answer.session_id);
+            return Err(Denied::Removed.into());
+        }
+        Ok(created(answer))
+    }
+}
 
 pub fn router(sfu: Arc<Sfu>, auth: Auth) -> Router {
     // 토큰은 쿠키가 아니라 Authorization 헤더로만 받으므로 모든 출처를 허용해도 안전하다.
@@ -45,6 +60,9 @@ pub fn router(sfu: Arc<Sfu>, auth: Auth) -> Router {
         .route("/whep/{room}/{stream}", post(whep))
         .route("/session/{id}", patch(trickle).delete(terminate))
         .route("/api/rooms/{room}/streams", get(streams))
+        .route("/admin/sessions", get(admin_sessions))
+        .route("/admin/sessions/{id}", delete(admin_close))
+        .route("/admin/rooms/{room}/users/{user}", delete(admin_remove))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -92,7 +110,9 @@ impl From<SfuError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {
-            ApiError::Denied(e @ Denied::Forbidden) => (StatusCode::FORBIDDEN, e.to_string()),
+            ApiError::Denied(e @ (Denied::Forbidden | Denied::Removed | Denied::AdminDisabled)) => {
+                (StatusCode::FORBIDDEN, e.to_string())
+            }
             ApiError::Denied(e) => {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -159,11 +179,14 @@ async fn whip(
         room: &room,
         stream: Some(&stream),
     };
-    app.auth.authorize(&headers, action)?;
+    let user = app.auth.authorize(&headers, action)?.user;
     require_content_type(&headers, SDP)?;
-    Ok(created(
-        app.sfu.publish(StreamKey { room, stream }, &offer)?,
-    ))
+    let key = StreamKey {
+        room: room.clone(),
+        stream,
+    };
+    let answer = app.sfu.publish(key, &offer, user.clone())?;
+    app.admit(answer, &room, user.as_deref())
 }
 
 async fn whep(
@@ -177,11 +200,14 @@ async fn whep(
         room: &room,
         stream: Some(&stream),
     };
-    app.auth.authorize(&headers, action)?;
+    let user = app.auth.authorize(&headers, action)?.user;
     require_content_type(&headers, SDP)?;
-    Ok(created(
-        app.sfu.subscribe(StreamKey { room, stream }, &offer)?,
-    ))
+    let key = StreamKey {
+        room: room.clone(),
+        stream,
+    };
+    let answer = app.sfu.subscribe(key, &offer, user.clone())?;
+    app.admit(answer, &room, user.as_deref())
 }
 
 fn created(answer: Answer) -> Response {
@@ -237,10 +263,70 @@ async fn streams(
         room: &room,
         stream: None,
     };
-    let scope = app.auth.authorize(&headers, action)?;
+    let scope = app.auth.authorize(&headers, action)?.scope;
     let mut streams = app.sfu.streams(&room);
     streams.retain(|s| scope.allows(&s.stream));
     Ok(Json(streams).into_response())
+}
+
+#[derive(Deserialize)]
+struct SessionFilter {
+    room: Option<String>,
+}
+
+async fn admin_sessions(
+    State(app): App,
+    Query(filter): Query<SessionFilter>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    app.auth.authorize_admin(&headers)?;
+    Ok(Json(app.sfu.sessions(filter.room.as_deref())).into_response())
+}
+
+async fn admin_close(
+    State(app): App,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    app.auth.authorize_admin(&headers)?;
+    let session = app.sfu.session(&id).ok_or(ApiError::NotFound)?;
+    app.sfu.close_session(&id);
+    let StreamKey { room, stream } = &session.key;
+    info!(room, stream, role = ?session.role, user = ?session.user, "session closed by admin");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Removal {
+    /// 다시 들어오지 못하게 막을 시간. 발급한 토큰의 수명보다 길어야 한다.
+    #[serde(default = "Removal::default_secs")]
+    block_secs: u32,
+}
+
+impl Removal {
+    fn default_secs() -> u32 {
+        3600
+    }
+}
+
+async fn admin_remove(
+    State(app): App,
+    Path((room, user)): Path<(String, String)>,
+    Query(removal): Query<Removal>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    app.auth.authorize_admin(&headers)?;
+    // 순서가 중요하다. `AppState::admit` 참고.
+    app.auth.remove_user(&room, &user, removal.block_secs);
+    let closed = app.sfu.close_user(&room, &user);
+    info!(
+        room,
+        user,
+        closed,
+        block_secs = removal.block_secs,
+        "user removed by admin"
+    );
+    Ok(Json(json!({ "closed": closed })).into_response())
 }
 
 async fn metrics(State(app): App) -> impl IntoResponse {
