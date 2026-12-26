@@ -18,6 +18,8 @@ let nextPort = 20000 + (process.pid % 500) * 24;
 function relay(port, target, net) {
   const front = createSocket('udp4');
   const flows = new Map();
+  // 단말이 망을 옮기거나 NAT 매핑이 바뀐 것처럼, 서버가 보는 클라이언트 주소를 모두 바꾼다.
+  net.roam = () => { for (const f of flows.values()) f.back.close(); flows.clear(); };
   front.on('message', (msg, client) => {
     const key = `${client.address}:${client.port}`;
     let flow = flows.get(key);
@@ -206,6 +208,25 @@ scenarios.loss = () => {
     assert(asked > 0 && resent > 0, 'both directions recover loss');
     assert(fps > 12, `fps ${fps}`);
     console.log(`  양방향 5% 손실에서 ${fps}fps, 상향 NACK ${asked}, 하향 재전송 ${resent}, 정지 ${after.video.freezeCount}회`);
+  });
+};
+
+scenarios.roam = () => {
+  const net = {};
+  return withServer(['--allow-anonymous'], net, async ({ url, browser }) => {
+    const pub = await client(browser, url);
+    await pub.evaluate(() => window.publish('/whip/r/s', 'VP8'));
+    await until(pub, 'publisher connected', (s) => s.state === 'connected', 10);
+    const sub = await client(browser, url);
+    await sub.evaluate(() => window.play('/whep/r/s'));
+    await until(sub, 'first frame', (s) => s.video?.framesDecoded > 30, 10);
+    net.roam();
+    await sleep(500);
+    const { framesDecoded } = (await stats(sub)).video;
+    // 서버는 기존 경로가 3초 조용해야 같은 우선순위의 새 경로로 옮긴다.
+    const gap = await until(sub, 'media resumes', (s) => s.video.framesDecoded > framesDecoded + 30, 12);
+    for (const page of [pub, sub]) assert.equal((await stats(page)).state, 'connected');
+    console.log(`  주소가 바뀐 뒤 ${gap}s 만에 재생 재개`);
   });
 };
 

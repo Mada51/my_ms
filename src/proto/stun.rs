@@ -13,6 +13,7 @@ pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 pub const ATTR_PRIORITY: u16 = 0x0024;
 pub const ATTR_USE_CANDIDATE: u16 = 0x0025;
 pub const ATTR_FINGERPRINT: u16 = 0x8028;
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029;
 
 const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const HEADER_LEN: usize = 20;
@@ -124,6 +125,18 @@ impl Builder {
 pub fn binding_success(transaction: &[u8; 12], mapped: SocketAddr, password: &str) -> Vec<u8> {
     Builder::new(BINDING_SUCCESS, transaction)
         .attr(ATTR_XOR_MAPPED_ADDRESS, &xor_address(mapped, transaction))
+        .finish(password)
+}
+
+/// 상대가 그 주소에서 실제로 받고 있는지 묻는다. 응답에는 같은 트랜잭션 ID가 돌아온다.
+pub fn binding_check(transaction: &[u8; 12], username: &str, password: &str) -> Vec<u8> {
+    // peer reflexive 후보의 표준 우선순위 (RFC 8445 5.1.2).
+    const PRIORITY: u32 = (110 << 24) | (65535 << 8) | 255;
+    Builder::new(BINDING_REQUEST, transaction)
+        .attr(ATTR_USERNAME, username.as_bytes())
+        .attr(ATTR_PRIORITY, &PRIORITY.to_be_bytes())
+        // ICE-lite는 항상 controlled이다. 역할 충돌은 상대가 판단할 일이라 tie-breaker는 쓰이지 않는다.
+        .attr(ATTR_ICE_CONTROLLED, &[0; 8])
         .finish(password)
 }
 
